@@ -100,6 +100,19 @@ impl FormatWatch {
             wake: WakeEvent(Arc::new(event(true)?)),
         });
         let stop = Arc::new(event(true)?);
+
+        // Seed the first value before the session can attach the driver. The
+        // watcher thread still owns subsequent changes, but leaving this read
+        // entirely asynchronous lets Windows open the endpoint's old 48 kHz
+        // default before the service has had a chance to select 96 kHz.
+        // `None` is a valid initial result: the thread below will publish the
+        // endpoint when it appears or becomes usable.
+        if let Ok(key) = open_render_key() {
+            let mut known = None;
+            let initial = read_format(&key, interface, &mut known);
+            *shared.format.lock().unwrap_or_else(|p| p.into_inner()) = initial;
+            shared.generation.store(1, Ordering::Release);
+        }
         let (iface, prefix) = (interface.to_string(), name.to_string());
         let (sh, st) = (shared.clone(), stop.clone());
         let thread = std::thread::Builder::new()
