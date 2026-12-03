@@ -16,6 +16,23 @@ use crate::graph::{
     Buds, Graph, HIFI_RATE, Objects, PROFILE_HIFI, PROFILE_UHQ, dump, graph, monitor,
 };
 
+/// `println!` that does not panic when stdout is gone: the tray calls this
+/// code too, and may have been started from a terminal that has closed.
+macro_rules! say {
+    ($($arg:tt)*) => {{
+        use std::io::Write;
+        let _ = writeln!(std::io::stdout(), $($arg)*);
+    }};
+}
+
+/// The same for stderr.
+macro_rules! complain {
+    ($($arg:tt)*) => {{
+        use std::io::Write;
+        let _ = writeln!(std::io::stderr(), $($arg)*);
+    }};
+}
+
 const UNIT: &str = "crossc-uhq-auto.service";
 
 /// Hi-res audio must play this long before switching up (skips a short probe of a file).
@@ -153,7 +170,7 @@ fn enable_auto(watcher: &Path) -> Result<(), String> {
 fn disable_auto() {
     if systemctl(&["is-enabled", UNIT]).is_some_and(|s| s == "enabled") {
         systemctl(&["disable", "--now", UNIT]);
-        println!("auto mode off");
+        say!("auto mode off");
     }
     if let Ok(p) = unit_path()
         && p.exists()
@@ -167,7 +184,7 @@ fn warn_rates(g: &Graph) {
     if let Some(rates) = &g.allowed_rates
         && !rates.contains("96000")
     {
-        println!(
+        say!(
             "note: PipeWire's default.clock.allowed-rates is {rates}, so audio above 48 kHz is resampled to \
              48 kHz before it reaches the buds. Add 96000 to it (pipewire.conf.d) for real 96 kHz."
         );
@@ -183,7 +200,7 @@ pub fn auto_active() -> bool {
 pub fn print_status() -> Result<(), String> {
     let g = &graph(&dump()?);
     if g.buds.is_empty() {
-        println!("no Galaxy Buds with SSC connected");
+        say!("no Galaxy Buds with SSC connected");
     }
     for b in &g.buds {
         let mode = match &b.sink {
@@ -205,9 +222,9 @@ pub fn print_status() -> Result<(), String> {
         } else {
             " (UHQ not offered by these buds)"
         };
-        println!("{}: {mode}{rate}{uhq}", b.name);
+        say!("{}: {mode}{rate}{uhq}", b.name);
     }
-    println!("auto mode: {}", if auto_active() { "on" } else { "off" });
+    say!("auto mode: {}", if auto_active() { "on" } else { "off" });
     warn_rates(g);
     Ok(())
 }
@@ -247,14 +264,14 @@ fn ensure_rate_rule() -> Result<bool, String> {
     std::fs::create_dir_all(path.parent().unwrap())
         .map_err(|e| format!("{}: {e}", path.display()))?;
     std::fs::write(&path, RATE_RULE).map_err(|e| format!("{}: {e}", path.display()))?;
-    println!("wrote {} (96 kHz graph while UHQ plays)", path.display());
+    say!("wrote {} (96 kHz graph while UHQ plays)", path.display());
     Ok(true)
 }
 
 /// Restarts WirePlumber so it reads new rules. That drops the buds' A2DP link,
 /// which they do not bring back by themselves, so they are reconnected.
 fn reload_wireplumber(addresses: &[String]) -> Result<(), String> {
-    println!("restarting WirePlumber to load it");
+    say!("restarting WirePlumber to load it");
     let ok = Command::new("systemctl")
         .args(["--user", "restart", "wireplumber"])
         .status()
@@ -265,7 +282,7 @@ fn reload_wireplumber(addresses: &[String]) -> Result<(), String> {
     }
     std::thread::sleep(Duration::from_secs(2));
     for a in addresses {
-        println!("reconnecting {a}");
+        say!("reconnecting {a}");
         let _ = Command::new("bluetoothctl")
             .args(["disconnect", a])
             .stdout(Stdio::null())
@@ -309,7 +326,7 @@ fn switch_all(target: Target) -> Result<(), String> {
             .as_ref()
             .is_some_and(|s| s.uhq == (target == Target::Uhq))
         {
-            println!(
+            say!(
                 "{}: already {}",
                 b.name,
                 if target == Target::Uhq { "UHQ" } else { "HiFi" }
@@ -319,7 +336,7 @@ fn switch_all(target: Target) -> Result<(), String> {
         }
         match set_profile(b, target) {
             Ok(()) => {
-                println!(
+                say!(
                     "{}: {}",
                     b.name,
                     if target == Target::Uhq {
@@ -330,7 +347,7 @@ fn switch_all(target: Target) -> Result<(), String> {
                 );
                 done += 1;
             }
-            Err(e) => eprintln!("{e}"),
+            Err(e) => complain!("{e}"),
         }
     }
     if done == 0 {
@@ -344,9 +361,7 @@ fn switch_all(target: Target) -> Result<(), String> {
 
 /// Auto mode itself: follow the graph and switch, until killed.
 pub fn watch() -> Result<(), String> {
-    println!(
-        "watching PipeWire: UHQ while audio above {HIFI_RATE} Hz plays into Galaxy Buds on SSC"
-    );
+    say!("watching PipeWire: UHQ while audio above {HIFI_RATE} Hz plays into Galaxy Buds on SSC");
     let mut auto: HashMap<u64, Auto> = HashMap::new();
     loop {
         let (mut child, rx) = monitor()?;
@@ -369,7 +384,7 @@ pub fn watch() -> Result<(), String> {
                         .decide(now, sink.uhq, sink.hires_playing())
                 {
                     match set_profile(&b, t) {
-                        Ok(()) => println!(
+                        Ok(()) => say!(
                             "{}: {}",
                             b.name,
                             if t == Target::Uhq {
@@ -378,13 +393,13 @@ pub fn watch() -> Result<(), String> {
                                 "back to HiFi"
                             }
                         ),
-                        Err(e) => eprintln!("{e}"),
+                        Err(e) => complain!("{e}"),
                     }
                 }
             }
         }
         let _ = child.wait();
-        println!("PipeWire went away; watching again when it is back");
+        say!("PipeWire went away; watching again when it is back");
         std::thread::sleep(Duration::from_secs(2));
     }
 }
@@ -404,7 +419,7 @@ pub fn apply(mode: Mode) -> Result<(), String> {
         Mode::Auto { watcher } => {
             prepare_rate_rule()?;
             enable_auto(watcher)?;
-            println!(
+            say!(
                 "auto mode on ({UNIT}): UHQ while audio above 48 kHz plays, HiFi otherwise; \
                  `crossc-cli uhq on` or `off` turns it off"
             );
