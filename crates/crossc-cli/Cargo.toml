@@ -19,6 +19,7 @@ ssc-enc = { path = "../ssc-enc" }
 crossc-core = { path = "../crossc-core", features = ["testing"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
+crossc-pipewire = { path = "../crossc-pipewire" }
 serde_json = "1"
 sha2 = "0.10"
 

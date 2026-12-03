@@ -1230,6 +1230,7 @@ dependencies = [
  "avdtp",
  "crossc-core",
  "crossc-ioctl",
+ "crossc-pipewire",
  "serde_json",
  "sha2 0.10.9",
  "ssc-enc",
@@ -1260,6 +1261,13 @@ dependencies = [
 [[package]]
 name = "crossc-ioctl"
 version = "0.4.0"
+
+[[package]]
+name = "crossc-pipewire"
+version = "0.4.0"
+dependencies = [
+ "serde_json",
+]
 
 [[package]]
 name = "crossc-service"
