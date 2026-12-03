@@ -69,6 +69,7 @@ use crate::driver::{Driver, DriverChannel, Interest, LinkProbe, PcmChunk, Wake};
 use crate::log::{Level, Log, RateLimit};
 use crate::media::{self, Choice, INT_SEID, StepError};
 use crate::pace::Clock;
+use crate::pcm::InputKind;
 use crate::peer::{LocalStream, PeerEvent};
 use crate::plan::{Plan, SscMode, select_plan};
 use crate::rtp::media_mtu_limit;
@@ -1480,6 +1481,22 @@ impl<D: Driver, P: LinkProbe, K: Clock> Session<D, P, K> {
 
     /// The endpoint's format is no longer the one the link was built for.
     fn on_format(&mut self, link: &mut Link<D>, fmt: PcmFormat) -> Flow {
+        // Windows can report or reopen this endpoint at 48 kHz after the
+        // service has already negotiated UHQ. Keep that UHQ link and resample
+        // the actual input up to the UHQ encoder rate. Otherwise the transient
+        // engine choice tears down UHQ and immediately renegotiates HiFi.
+        if link.plan.mode == SscMode::Uhq && fmt.sample_rate != 96_000 {
+            let mut plan = link.plan;
+            plan.resample_to = Some(96_000);
+            plan.input = InputKind::I24;
+            self.info(&format!(
+                "endpoint format is now {}: keeping UHQ 96 kHz/24 and resampling input",
+                fmt_format(fmt)
+            ));
+            link.pipe.retarget(fmt, &plan);
+            link.fmt = fmt;
+            return Flow::Keep;
+        }
         let mut plan = match select_plan(fmt, link.sep.flags, &self.settings) {
             Ok(p) => p,
             Err(e) => return down(format!("endpoint format changed: {e}"), true),
