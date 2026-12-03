@@ -159,7 +159,8 @@ audio device.
 | `crates/crossc-core` | Device access, stream session, packetiser, resampler |
 | `crates/crossc-service` | The Windows service |
 | `crates/crossc-status` | Status the service publishes on a named pipe: protocol, server, client |
-| `crates/crossc-tray` | Tray icon and details window |
+| `crates/crossc-tray` | Tray icon and details window (Windows and Linux) |
+| `crates/crossc-pipewire` | Linux: the buds in the PipeWire graph and the UHQ switch, for `crossc-cli` and `crossc-tray` |
 | `crates/crossc-cli` | `probe`, `media`, `play`, `raw` |
 | `crates/crossc-installer` | Installer (GPUI) |
 | `linux/` | Linux: PipeWire A2DP codec plugin in Rust (own cargo workspace), see [linux/README.md](linux/README.md) |

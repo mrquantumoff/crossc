@@ -11,8 +11,8 @@ through `extern "C"` and encoding with [`ssc-enc`](../crates/ssc-enc), the
 same encoder the Windows service uses.
 
 > **Experimental.** Encoding, packetisation and the plugin ABI are tested
-> offline (see [Tests](#tests)). Playback to real buds on Linux has not been
-> tested yet.
+> offline (see [Tests](#tests)), and playback to real buds on Linux has been
+> tested. The adaptive bitrate on a congested link has not.
 
 ## How PipeWire finds it
 
@@ -48,8 +48,8 @@ curl -fsSL https://raw.githubusercontent.com/mrquantumoff/crossc/master/linux/in
 The script downloads the latest release's `crossc-linux-<version>-x86_64.tar.gz`,
 checks it against its `.sha256`, and installs the plugin into PipeWire's SPA
 plugin directory (in the slot that PipeWire has, see above) and `crossc-cli`
-into `/usr/local/bin`. It asks for sudo only to copy those two files, then
-restarts PipeWire and WirePlumber in your session and reconnects your
+and `crossc-tray` into `/usr/local/bin`. It asks for sudo only to copy those
+files, then restarts PipeWire and WirePlumber in your session and reconnects your
 Bluetooth headphones (the restart drops their A2DP link). It refuses to replace a
 real LC3plus plugin, and it warns when your PipeWire is not the version the
 plugin was built for.
@@ -66,7 +66,8 @@ Options, also for a downloaded copy of the script (`install.sh --help`):
 | `--version v0.4.0` | that release instead of the latest |
 | `--from-source [DIR]` | build the crossc checkout in DIR (default: the one holding the script); needs Rust, clang and pkg-config |
 | `--uhq auto\|on\|off` | afterwards run `crossc-cli uhq <mode>`: UHQ for audio above 48 kHz, always, or never |
-| `--uninstall` | remove the plugin, `crossc-cli`, the UHQ auto service and its 96 kHz rule |
+| `--tray-autostart` | start the [tray icon](#tray-icon) at every login |
+| `--uninstall` | remove the plugin, `crossc-cli`, `crossc-tray` and its autostart entry, the UHQ auto service and its 96 kHz rule |
 | `--no-restart` | leave PipeWire running; the plugin loads at its next start |
 
 `PREFIX` (default `/usr/local`) and `SPA_DIR` (default: found automatically)
@@ -85,8 +86,9 @@ crossc-cli update --version v0.4.0 | --force
 asks GitHub for the latest release, and when that is newer downloads its
 Linux tarball, checks the `.sha256` (and GitHub's digest of the asset), and
 runs the `install.sh` inside it. So the plugin and `crossc-cli` itself are
-updated together, and a UHQ auto service keeps running on the new
-`crossc-cli`. Downloads go through the system's `curl`. The `update`
+updated together with `crossc-tray`, and a UHQ auto service keeps running on
+the new `crossc-cli`. A running tray icon keeps the previous version until
+it is restarted. Downloads go through the system's `curl`. The `update`
 command exists only in Linux builds of `crossc-cli`.
 
 ## Build from source
@@ -102,9 +104,12 @@ systemctl --user restart pipewire wireplumber
 ```
 
 `sudo make uninstall` removes it. `install.sh --from-source` does the same
-and also installs `crossc-cli`. `make dist PW_SRC=<PipeWire 1.6.11 checkout>`
-builds the release tarball, with the plugin for both slots, as the release
-workflow does.
+and also installs `crossc-cli` and `crossc-tray`. The tray icon's window
+toolkit (GPUI) needs the libxkbcommon, libxkbcommon-x11 and libxcb headers
+(`libxkbcommon-dev libxkbcommon-x11-dev libxcb1-dev` on Debian/Ubuntu);
+without them the script installs everything but the tray icon.
+`make dist PW_SRC=<PipeWire 1.6.11 checkout>` builds the release tarball,
+with the plugin for both slots, as the release workflow does.
 
 ## Modes and settings
 
@@ -177,6 +182,38 @@ waits for the next packet, so a packet never mixes rates. This follows the
 Windows service's controller (`crates/crossc-core/src/abr.rs`), reduced to the
 signals PipeWire gives a codec.
 
+## Tray icon
+
+```sh
+crossc-tray                  # the icon; one per session
+crossc-tray --print-once     # the same status as text
+crossc-tray --autostart on   # start it at every login (off: no longer)
+```
+
+`crossc-tray` is the Windows tray app on Linux: an icon whose bars show
+the mode (one for plain SSC, two for HiFi, three for UHQ; green while
+audio plays) and a details window with one card per pair of buds. It is
+also in the application menu as *crossc tray*.
+
+There is no crossc service on Linux to ask, so everything shown is read off
+the PipeWire graph with `pw-dump`: which profile the buds are on, whether
+audio goes out, at which rate, and the rate of what plays into them (so
+"resampled from 96 kHz" shows when UHQ is not in use). The plugin's own
+numbers (bitrate, packets, MTU, delay) are not in the graph and are not
+shown. Buds on another codec show as *Not on SSC*.
+
+The menu has *Open details*, *Copy details* (needs `wl-copy`, `xclip` or
+`xsel`), the three UHQ modes of `crossc-cli uhq` (auto needs `crossc-cli`
+installed next to it or on the `PATH`), and *Start on login*, which writes
+`~/.config/autostart/crossc-tray.desktop`.
+
+The icon is a StatusNotifierItem: KDE Plasma, COSMIC and most panels show
+it as is, GNOME needs the *AppIndicator and KStatusNotifierItem Support*
+extension. The details window is an ordinary window that the compositor
+places; it closes on Esc, on losing the focus, or on another click on the
+icon. It needs Vulkan, libxkbcommon and libxcb at run time, and
+`libwayland-client` on Wayland.
+
 ## Handoff from a Samsung phone
 
 [seuil](https://github.com/Eddie02345/seuil) is a separate daemon that uses
@@ -190,8 +227,8 @@ AAC, so choose *SSC* once by hand; with the patch, SSC already ranks above
 AAC.
 
 seuil is installed on its own (see its README) and is GPL-3.0; crossc does
-not include or link any of its code. The two have not been tested together
-with real buds yet.
+not include or link any of its code. The two have been tested together with
+real buds.
 
 ## Tests
 
@@ -211,8 +248,8 @@ with real buds yet.
   every RTP header must match, and no packet may exceed the MTU. At 192 kb/s
   the frames' sizes and headers match Samsung's own encoder output.
 
-What is not tested yet: playback to real buds over BlueZ, and the adaptive
-bitrate on a congested link.
+Playback to real buds over BlueZ has been tested. What is not tested
+yet: the adaptive bitrate on a congested link.
 
 ## Layout
 
@@ -226,8 +263,10 @@ bitrate on a congested link.
 | `pipewire/` | PipeWire's private codec headers (MIT). |
 | `patches/pipewire-ssc.patch` | Gives PipeWire its own SSC codec id and slot. |
 | `install.sh` | Installer and uninstaller; also what `crossc-cli update` runs. |
+| `crossc-tray.desktop` | The tray icon's application menu entry. |
 | `../crates/crossc-cli/src/update.rs` | `crossc-cli update` (Linux builds only). |
-| `../crates/crossc-cli/src/uhq.rs` | `crossc-cli uhq` and its auto mode (Linux builds only). |
+| `../crates/crossc-pipewire` | The buds in the PipeWire graph (`pw-dump`) and the UHQ switch (`wpctl`), shared by `crossc-cli uhq` and `crossc-tray`. |
+| `../crates/crossc-tray` | The tray icon and its details window (`source_linux.rs`, `tray_linux.rs`). |
 
 This directory is its own Cargo workspace, so the Windows workspace at the
 repository root never builds it.
