@@ -34,9 +34,22 @@ pub struct Buds {
 pub struct Sink {
     pub node: u64,
     pub uhq: bool,
+    /// The rate audio is sent to the buds at.
     pub rate: Option<u64>,
+    /// The sample format the codec is fed, as PipeWire names it ("S32LE",
+    /// "S16LE"): 16-bit on the HiFi profile is plain SSC.
+    pub format: Option<String>,
+    /// Audio is going out.
+    pub running: bool,
+    /// The highest rate among the running streams that play into this sink.
+    pub playing_rate: Option<u64>,
+}
+
+impl Sink {
     /// A running stream above 48 kHz plays into this sink.
-    pub hires_playing: bool,
+    pub fn hires_playing(&self) -> bool {
+        self.playing_rate.is_some_and(|r| r > HIFI_RATE)
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -74,17 +87,17 @@ pub fn graph(objects: &[Value]) -> Graph {
             ))
         })
         .collect();
-    let hires_running = |node: u64| {
-        nodes.iter().any(|n| {
-            id_of(&n["id"]) == Some(node)
-                && props(n)["media.class"]
-                    .as_str()
-                    .is_some_and(|c| c.starts_with("Stream/Output/Audio"))
-                && n["info"]["state"] == "running"
-                && first_param(n, "Format")
-                    .and_then(|f| f["rate"].as_u64())
-                    .is_some_and(|r| r > HIFI_RATE)
-        })
+    let running_rate = |node: u64| {
+        nodes
+            .iter()
+            .find(|n| {
+                id_of(&n["id"]) == Some(node)
+                    && props(n)["media.class"]
+                        .as_str()
+                        .is_some_and(|c| c.starts_with("Stream/Output/Audio"))
+                    && n["info"]["state"] == "running"
+            })
+            .and_then(|n| first_param(n, "Format")?["rate"].as_u64())
     };
 
     let buds = objects
@@ -115,13 +128,20 @@ pub fn graph(objects: &[Value]) -> Graph {
                 })
                 .and_then(|n| {
                     let node = id_of(&n["id"])?;
+                    let format = first_param(n, "Format");
                     Some(Sink {
                         node,
                         uhq: props(n)["api.bluez5.codec"] == "ssc_uhq",
-                        rate: first_param(n, "Format").and_then(|f| f["rate"].as_u64()),
-                        hires_playing: links
+                        rate: format.and_then(|f| f["rate"].as_u64()),
+                        format: format
+                            .and_then(|f| f["format"].as_str())
+                            .map(str::to_string),
+                        running: n["info"]["state"] == "running",
+                        playing_rate: links
                             .iter()
-                            .any(|&(out, inp)| inp == node && hires_running(out)),
+                            .filter(|&&(_, inp)| inp == node)
+                            .filter_map(|&(out, _)| running_rate(out))
+                            .max(),
                     })
                 });
             Some(Buds {
@@ -153,16 +173,45 @@ pub fn graph(objects: &[Value]) -> Graph {
     }
 }
 
+/// Why the graph cannot be read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Unreadable {
+    /// `pw-dump` cannot be started: PipeWire's tools are not installed.
+    NoPwDump(String),
+    /// `pw-dump` ran and failed, as it does when PipeWire is not running.
+    NoPipeWire,
+    /// What `pw-dump` printed is not a list of objects.
+    Malformed(String),
+}
+
+impl std::fmt::Display for Unreadable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Unreadable::NoPwDump(e) => {
+                write!(f, "cannot run pw-dump ({e}); is PipeWire installed?")
+            }
+            Unreadable::NoPipeWire => f.write_str("pw-dump failed; is PipeWire running?"),
+            Unreadable::Malformed(e) => write!(f, "pw-dump output: {e}"),
+        }
+    }
+}
+
+impl From<Unreadable> for String {
+    fn from(e: Unreadable) -> String {
+        e.to_string()
+    }
+}
+
 /// The graph's objects as they are now.
-pub fn dump() -> Result<Vec<Value>, String> {
+pub fn dump() -> Result<Vec<Value>, Unreadable> {
     let o = Command::new("pw-dump")
         .arg("--no-colors")
         .output()
-        .map_err(|e| format!("cannot run pw-dump ({e}); is PipeWire installed?"))?;
+        .map_err(|e| Unreadable::NoPwDump(e.to_string()))?;
     if !o.status.success() {
-        return Err("pw-dump failed; is PipeWire running?".into());
+        return Err(Unreadable::NoPipeWire);
     }
-    serde_json::from_slice(&o.stdout).map_err(|e| format!("pw-dump output: {e}"))
+    serde_json::from_slice(&o.stdout).map_err(|e| Unreadable::Malformed(e.to_string()))
 }
 
 /// Recursive merge of a `pw-dump --monitor` update into the object it updates.
@@ -209,13 +258,13 @@ impl Objects {
 
 /// One `pw-dump --monitor` session: its batches arrive on the returned channel
 /// until PipeWire goes away.
-pub fn monitor() -> Result<(Child, mpsc::Receiver<Vec<Value>>), String> {
+pub fn monitor() -> Result<(Child, mpsc::Receiver<Vec<Value>>), Unreadable> {
     let mut child = Command::new("pw-dump")
         .args(["--monitor", "--no-colors"])
         .stdout(Stdio::piped())
         .spawn()
-        .map_err(|e| format!("cannot run pw-dump: {e}"))?;
-    let stdout = child.stdout.take().ok_or("pw-dump has no output")?;
+        .map_err(|e| Unreadable::NoPwDump(e.to_string()))?;
+    let stdout = child.stdout.take().expect("stdout was asked for");
     let (tx, rx) = mpsc::channel::<Vec<Value>>();
     std::thread::spawn(move || {
         let stream =
@@ -251,7 +300,7 @@ mod tests {
             json!({"id": 82, "type": "PipeWire:Interface:Node",
                    "info": {"state": "running",
                             "props": {"media.class": "Audio/Sink", "device.id": 70, "api.bluez5.codec": codec},
-                            "params": {"Format": [{"rate": 48000}]}}}),
+                            "params": {"Format": [{"format": "S32LE", "rate": 48000}]}}}),
             json!({"id": 90, "type": "PipeWire:Interface:Node",
                    "info": {"state": stream_state,
                             "props": {"media.class": "Stream/Output/Audio"},
@@ -272,23 +321,27 @@ mod tests {
         );
         assert_eq!(b.profile.as_deref(), Some("a2dp-sink-ssc"));
         let s = b.sink.as_ref().unwrap();
-        assert!(!s.uhq && s.hires_playing && s.rate == Some(48000));
+        assert!(!s.uhq && s.hires_playing() && s.rate == Some(48000));
+        assert!(s.running && s.format.as_deref() == Some("S32LE"));
+        assert_eq!(s.playing_rate, Some(96000));
         assert!(g.allowed_rates.unwrap().contains("96000"));
     }
 
     #[test]
-    fn only_running_streams_above_48k_count() {
-        let s = |rate, state| {
-            graph(&objects(rate, state, "ssc")).buds[0]
+    fn only_running_streams_count_and_above_48k_is_hires() {
+        let sink = |rate, state| {
+            graph(&objects(rate, state, "ssc"))
+                .buds
+                .remove(0)
                 .sink
-                .as_ref()
                 .unwrap()
-                .hires_playing
         };
-        assert!(!s(48000, "running"));
-        assert!(!s(44100, "running"));
-        assert!(!s(96000, "idle"));
-        assert!(s(88200, "running"));
+        assert_eq!(sink(48000, "running").playing_rate, Some(48000));
+        assert_eq!(sink(96000, "idle").playing_rate, None);
+        assert!(!sink(48000, "running").hires_playing());
+        assert!(!sink(44100, "running").hires_playing());
+        assert!(!sink(96000, "idle").hires_playing());
+        assert!(sink(88200, "running").hires_playing());
     }
 
     #[test]

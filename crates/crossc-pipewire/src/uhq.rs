@@ -366,7 +366,7 @@ pub fn watch() -> Result<(), String> {
                 if let Some(t) =
                     auto.entry(b.device)
                         .or_default()
-                        .decide(now, sink.uhq, sink.hires_playing)
+                        .decide(now, sink.uhq, sink.hires_playing())
                 {
                     match set_profile(&b, t) {
                         Ok(()) => println!(
