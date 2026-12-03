@@ -11,8 +11,8 @@ through `extern "C"` and encoding with [`ssc-enc`](../crates/ssc-enc), the
 same encoder the Windows service uses.
 
 > **Experimental.** Encoding, packetisation and the plugin ABI are tested
-> offline (see [Tests](#tests)). Playback to real buds on Linux has not been
-> tested yet.
+> offline (see [Tests](#tests)), and playback to real buds on Linux has been
+> tested. The adaptive bitrate on a congested link has not.
 
 ## How PipeWire finds it
 
@@ -190,8 +190,8 @@ AAC, so choose *SSC* once by hand; with the patch, SSC already ranks above
 AAC.
 
 seuil is installed on its own (see its README) and is GPL-3.0; crossc does
-not include or link any of its code. The two have not been tested together
-with real buds yet.
+not include or link any of its code. The two have been tested together with
+real buds.
 
 ## Tests
 
@@ -211,8 +211,8 @@ with real buds yet.
   every RTP header must match, and no packet may exceed the MTU. At 192 kb/s
   the frames' sizes and headers match Samsung's own encoder output.
 
-What is not tested yet: playback to real buds over BlueZ, and the adaptive
-bitrate on a congested link.
+Playback to real buds over BlueZ has been tested. What is not tested
+yet: the adaptive bitrate on a congested link.
 
 ## Layout
 
