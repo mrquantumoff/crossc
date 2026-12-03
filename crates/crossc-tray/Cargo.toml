@@ -2,7 +2,7 @@
 name = "crossc-tray"
 version = "0.4.0"
 edition = "2024"
-description = "Notification-area icon and flyout that show what crossc-service is streaming to the Galaxy Buds"
+description = "Notification-area icon and flyout that show what crossc is streaming to the Galaxy Buds (Windows: from crossc-service; Linux: from the PipeWire graph)"
 publish = false
 
 [[bin]]
@@ -13,12 +13,20 @@ path = "src/main.rs"
 crossc-status = { path = "../crossc-status" }
 
 # The flyout window. Same pinned version as crossc-installer.
-[target.'cfg(windows)'.dependencies]
+[target.'cfg(any(windows, target_os = "linux"))'.dependencies]
 gpui = "=0.2.2"
-# Snapshots from the pipe thread to the flyout's UI task, without polling. Already in the dependency graph through gpui.
+# States from the source's thread to the flyout's UI task, without polling. Already in the dependency graph through gpui.
 async-channel = "2"
+
+[target.'cfg(windows)'.dependencies]
 # The flyout's HWND, to place it next to the notification area. Already in the dependency graph through gpui.
 raw-window-handle = "0.6"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+# Where the states come from on Linux, and the UHQ switch.
+crossc-pipewire = { path = "../crossc-pipewire" }
+# The icon: a StatusNotifierItem on the session bus. async-io because gpui already brings it; no tokio.
+ksni = { version = "0.3", default-features = false, features = ["async-io", "blocking"] }
 
 [target.'cfg(windows)'.dependencies.windows]
 version = "=0.62.2"
@@ -37,3 +45,7 @@ features = [
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ]
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+# pw-dump fixtures for the tests of the graph-to-status mapping.
+serde_json = "1"

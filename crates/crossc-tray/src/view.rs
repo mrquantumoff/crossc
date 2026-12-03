@@ -24,6 +24,82 @@ pub enum Outage {
     Untrusted,
     /// The connection ended or went silent; it is being set up again.
     Lost,
+    /// Linux: PipeWire is not running, so there is no graph to read.
+    NoPipeWire,
+    /// Linux: `pw-dump`, which reads the graph, cannot be started.
+    NoPwDump,
+    /// Linux: what `pw-dump` printed is not a graph.
+    GraphUnreadable,
+}
+
+/// Where the states come from, which decides what they can say and how
+/// the texts name things. One table per platform ([`Words`]); nothing
+/// else in this file asks which system it runs on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Platform {
+    /// crossc-service reports over its status pipe.
+    Windows,
+    /// The PipeWire graph is read: crossc is a codec plugin inside
+    /// PipeWire and reports nothing itself.
+    Linux,
+}
+
+/// What differs between the platforms.
+struct Words {
+    connecting: &'static str,
+    /// Title and sentence for a status without any buds.
+    no_buds: (&'static str, &'static str),
+    /// The row for the audio as it arrives, before crossc: its label, and
+    /// its value while there is none.
+    input: (&'static str, &'static str),
+    /// The source reports the link's numbers (bitrate, packets, MTU,
+    /// delay, codec options), the driver and the counters. Without them
+    /// those rows do not exist: a zero would read as a measurement.
+    link_numbers: bool,
+    /// A service stands behind the status: the footer and the report name
+    /// its version, its uptime and the status protocol.
+    service: bool,
+}
+
+const WINDOWS: Words = Words {
+    connecting: "Asking the crossc service for its status.",
+    no_buds: (
+        "No buds",
+        "The crossc service is running, but no buds with the crossc driver are present. \
+         Install the driver on your paired Galaxy Buds with the crossc installer.",
+    ),
+    input: ("Windows format", "nothing played yet"),
+    link_numbers: true,
+    service: true,
+};
+
+const LINUX: Words = Words {
+    connecting: "Reading the PipeWire graph.",
+    no_buds: (
+        "No buds",
+        "No connected Bluetooth device offers the SSC profiles. Connect your Galaxy Buds; \
+         if they are connected, PipeWire has not loaded the crossc codec plugin \
+         (install.sh puts it in place and restarts PipeWire).",
+    ),
+    input: ("Source audio", "nothing playing"),
+    link_numbers: false,
+    service: false,
+};
+
+impl Platform {
+    /// The one this program was built for.
+    pub const HOST: Platform = if cfg!(windows) {
+        Platform::Windows
+    } else {
+        Platform::Linux
+    };
+
+    fn words(self) -> &'static Words {
+        match self {
+            Platform::Windows => &WINDOWS,
+            Platform::Linux => &LINUX,
+        }
+    }
 }
 
 /// Where the tray's knowledge comes from at the moment.
@@ -55,7 +131,7 @@ impl Quality {
 /// The icon in the notification area.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Glyph {
-    /// No service.
+    /// No service (Linux: no PipeWire).
     Off,
     /// Something is wrong that waiting does not fix (protocol version,
     /// access, unreadable status, a status pipe that is not the service's).
@@ -118,10 +194,15 @@ pub fn shown(s: &Snapshot) -> impl Iterator<Item = &DeviceStatus> {
 /// The icon for a state.
 pub fn glyph(feed: &Feed) -> Glyph {
     match feed {
-        Feed::Connecting | Feed::Down(Outage::NotRunning) => Glyph::Off,
+        Feed::Connecting | Feed::Down(Outage::NotRunning | Outage::NoPipeWire) => Glyph::Off,
         Feed::Down(Outage::Lost | Outage::Busy) => Glyph::Waiting,
         Feed::Down(
-            Outage::Denied | Outage::Version { .. } | Outage::Unreadable | Outage::Untrusted,
+            Outage::Denied
+            | Outage::Version { .. }
+            | Outage::Unreadable
+            | Outage::Untrusted
+            | Outage::NoPwDump
+            | Outage::GraphUnreadable,
         ) => Glyph::Problem,
         Feed::Live(s) => shown(s)
             .map(device_glyph)
@@ -212,15 +293,18 @@ pub fn short_name(d: &DeviceStatus) -> &str {
 }
 
 /// "UHQ 96 kHz/24 · 584 kbps · MTU 1005": mode, sample rate and depth,
-/// bitrate, media MTU limit.
-pub fn stream_line(l: &LinkStatus) -> String {
+/// and where the link's numbers are known, bitrate and media MTU limit.
+pub fn stream_line(p: Platform, l: &LinkStatus) -> String {
     let line = format!(
-        "{} {}/{} · {} kbps",
+        "{} {}/{}",
         mode_name(l.mode),
         rate(l.stream_rate),
-        l.stream_bits,
-        l.bitrate_kbps
+        l.stream_bits
     );
+    if !p.words().link_numbers {
+        return line;
+    }
+    let line = format!("{line} · {} kbps", l.bitrate_kbps);
     match l.mtu_limit {
         0 => line, // a service that does not say
         mtu => format!("{line} · MTU {mtu}"),
@@ -236,6 +320,7 @@ pub fn phase_text(d: &DeviceStatus) -> &'static str {
         LinkPhase::Streaming => "streaming",
         LinkPhase::Reconnecting => "reconnecting",
         LinkPhase::Stopped => "stopped",
+        LinkPhase::OtherCodec => "not on SSC",
         LinkPhase::Unknown => "state unknown",
     }
 }
@@ -244,7 +329,7 @@ fn phase_tone(p: LinkPhase) -> Tone {
     match p {
         LinkPhase::Streaming => Tone::Good,
         LinkPhase::Ready => Tone::Normal,
-        LinkPhase::Reconnecting | LinkPhase::WaitingDriver => Tone::Warn,
+        LinkPhase::Reconnecting | LinkPhase::WaitingDriver | LinkPhase::OtherCodec => Tone::Warn,
         LinkPhase::WaitingBuds | LinkPhase::Stopped | LinkPhase::Unknown => Tone::Muted,
     }
 }
@@ -258,23 +343,20 @@ fn phase_tone(p: LinkPhase) -> Tone {
 pub const TOOLTIP_MAX: usize = 127;
 
 /// One device in one line: "Buds4 Pro — UHQ 96 kHz/24 · 584 kbps · MTU 1005".
-pub fn device_line(d: &DeviceStatus) -> String {
+pub fn device_line(p: Platform, d: &DeviceStatus) -> String {
     let name = short_name(d);
     match (d.phase, &d.link) {
-        (LinkPhase::Streaming, Some(l)) => format!("{name} — {}", stream_line(l)),
-        (LinkPhase::Ready, Some(l)) => format!("{name} — {}, idle", stream_line(l)),
+        (LinkPhase::Streaming, Some(l)) => format!("{name} — {}", stream_line(p, l)),
+        (LinkPhase::Ready, Some(l)) => format!("{name} — {}, idle", stream_line(p, l)),
         _ => format!("{name} — {}", phase_text(d)),
     }
 }
 
 /// What to say when there are no cards to show: a title and a sentence.
-pub fn headline(feed: &Feed) -> Option<(Tone, &'static str, String)> {
+pub fn headline(p: Platform, feed: &Feed) -> Option<(Tone, &'static str, String)> {
+    let words = p.words();
     let (tone, title, text) = match feed {
-        Feed::Connecting => (
-            Tone::Muted,
-            "Connecting",
-            "Asking the crossc service for its status.".to_string(),
-        ),
+        Feed::Connecting => (Tone::Muted, "Connecting", words.connecting.to_string()),
         Feed::Down(Outage::NotRunning) => (
             Tone::Bad,
             "Service not running",
@@ -325,13 +407,28 @@ pub fn headline(feed: &Feed) -> Option<(Tone, &'static str, String)> {
             "Reconnecting",
             "The connection to the crossc service ended. Connecting again.".to_string(),
         ),
-        Feed::Live(s) if s.devices.is_empty() => (
-            Tone::Muted,
-            "No buds",
-            "The crossc service is running, but no buds with the crossc driver are present. \
-             Install the driver on your paired Galaxy Buds with the crossc installer."
+        Feed::Down(Outage::NoPipeWire) => (
+            Tone::Bad,
+            "PipeWire not running",
+            "PipeWire is not running, so there is nothing to show. crossc plays through \
+             PipeWire: start it with `systemctl --user start pipewire wireplumber`."
                 .to_string(),
         ),
+        Feed::Down(Outage::NoPwDump) => (
+            Tone::Bad,
+            "pw-dump missing",
+            "This tray app reads PipeWire with `pw-dump`, which cannot be started. Install \
+             PipeWire's command-line tools (the package that has pw-dump and wpctl)."
+                .to_string(),
+        ),
+        Feed::Down(Outage::GraphUnreadable) => (
+            Tone::Warn,
+            "PipeWire unreadable",
+            "What `pw-dump` printed is not a PipeWire graph this tray app understands.".to_string(),
+        ),
+        Feed::Live(s) if s.devices.is_empty() => {
+            (Tone::Muted, words.no_buds.0, words.no_buds.1.to_string())
+        }
         Feed::Live(s) if shown(s).next().is_none() => (
             Tone::Muted,
             "Buds not connected",
@@ -365,16 +462,25 @@ pub fn fit_utf16(s: &str, max: usize) -> String {
 }
 
 /// The icon's tooltip: one line per device, or what is wrong.
-pub fn tooltip(feed: &Feed) -> String {
-    let text = match (feed, headline(feed)) {
-        (Feed::Live(s), None) => shown(s).map(device_line).collect::<Vec<_>>().join("\n"),
+pub fn tooltip(p: Platform, feed: &Feed) -> String {
+    let text = match (feed, headline(p, feed)) {
+        (Feed::Live(s), None) => shown(s)
+            .map(|d| device_line(p, d))
+            .collect::<Vec<_>>()
+            .join("\n"),
         (_, Some((_, title, _))) => format!("crossc — {}", lower_first(title)),
         (_, None) => "crossc".to_string(),
     };
     fit_utf16(&text, TOOLTIP_MAX)
 }
 
+/// A title inside a sentence: its first letter in lower case, unless the
+/// first word is a name with capitals of its own ("PipeWire").
 fn lower_first(s: &str) -> String {
+    let first_word = s.split(' ').next().unwrap_or(s);
+    if first_word.chars().skip(1).any(char::is_uppercase) {
+        return s.to_string();
+    }
     let mut c = s.chars();
     match c.next() {
         Some(first) => first.to_lowercase().chain(c).collect(),
@@ -451,13 +557,17 @@ pub struct Card {
     pub note: Option<(Tone, String)>,
 }
 
+/// "48 kHz · 24-bit · 2 ch"; a depth or channel count of 0 is not known
+/// and left out.
 fn format_row(f: &PcmFormat) -> String {
-    format!(
-        "{} · {}-bit · {} ch",
-        rate(f.sample_rate),
-        f.bits,
-        f.channels
-    )
+    let mut parts = vec![rate(f.sample_rate)];
+    if f.bits != 0 {
+        parts.push(format!("{}-bit", f.bits));
+    }
+    if f.channels != 0 {
+        parts.push(format!("{} ch", f.channels));
+    }
+    parts.join(" · ")
 }
 
 fn sent_row(l: &LinkStatus, endpoint: Option<&PcmFormat>) -> Row {
@@ -558,12 +668,14 @@ fn waiting_for(p: LinkPhase) -> &'static str {
         LinkPhase::WaitingBuds => "Waiting for the buds to connect to this PC",
         LinkPhase::Reconnecting => "Setting the stream up again",
         LinkPhase::Stopped => "The service has stopped this stream",
+        LinkPhase::OtherCodec => "Connected, but another codec carries the audio",
         LinkPhase::Ready | LinkPhase::Streaming | LinkPhase::Unknown => "",
     }
 }
 
-/// The four numbers of a stream, for the top of its card.
-fn stats(l: &LinkStatus) -> Vec<Stat> {
+/// The numbers of a stream, for the top of its card: four, or the two
+/// that are known without the link's numbers.
+fn stats(p: Platform, l: &LinkStatus) -> Vec<Stat> {
     let stat = |label, value: String| Stat {
         label,
         value,
@@ -574,7 +686,7 @@ fn stats(l: &LinkStatus) -> Vec<Stat> {
     } else {
         l.bitrate_kbps
     };
-    vec![
+    let mut stats = vec![
         stat(
             "Mode",
             match l.mode {
@@ -583,6 +695,11 @@ fn stats(l: &LinkStatus) -> Vec<Stat> {
             },
         ),
         stat("Sample rate", rate(l.stream_rate)),
+    ];
+    if !p.words().link_numbers {
+        return stats;
+    }
+    stats.extend([
         Stat {
             tone: if l.bitrate_kbps < top {
                 Tone::Warn
@@ -598,21 +715,26 @@ fn stats(l: &LinkStatus) -> Vec<Stat> {
             },
             mtu => stat("Media MTU", format!("{mtu} B")),
         },
-    ]
+    ]);
+    stats
 }
 
 /// The card of one device. `now`: the sender's clock (seconds since the
 /// Unix epoch), for "… ago".
-pub fn card(d: &DeviceStatus, now: u64) -> Card {
+pub fn card(p: Platform, d: &DeviceStatus, now: u64) -> Card {
+    let words = p.words();
     let mut sections = Vec::new();
 
     let mut audio = Vec::new();
+    let (input, no_input) = words.input;
     audio.push(match &d.endpoint {
-        Some(f) => row("Windows format", format_row(f)),
-        None => row("Windows format", "nothing played yet").tone(Tone::Muted),
+        Some(f) => row(input, format_row(f)),
+        None => row(input, no_input).tone(Tone::Muted),
     });
     if let Some(l) = &d.link {
         audio.push(sent_row(l, d.endpoint.as_ref()));
+    }
+    if let Some(l) = d.link.as_ref().filter(|_| words.link_numbers) {
         audio.push(bitrate_row(l));
         audio.push(match l.sink_delay_tenth_ms {
             Some(t) => {
@@ -638,7 +760,7 @@ pub fn card(d: &DeviceStatus, now: u64) -> Card {
                 .detail(d.phase_reason.clone()),
         );
     }
-    if let Some(l) = &d.link {
+    if let Some(l) = d.link.as_ref().filter(|_| words.link_numbers) {
         link.push(row(
             "Packet",
             format!(
@@ -660,21 +782,24 @@ pub fn card(d: &DeviceStatus, now: u64) -> Card {
             .detail("in use, of what the buds offer"),
         );
     }
-    link.push(match &d.driver {
-        Some(drv) => {
-            row("Driver", drv.version.clone()).detail(format!("interface version {}", drv.protocol))
-        }
-        None => row("Driver", "no answer").tone(Tone::Muted),
-    });
-    sections.push(Section {
-        title: "Link",
-        rows: link,
-    });
+    if words.link_numbers {
+        link.push(match &d.driver {
+            Some(drv) => row("Driver", drv.version.clone())
+                .detail(format!("interface version {}", drv.protocol)),
+            None => row("Driver", "no answer").tone(Tone::Muted),
+        });
+    }
+    if !link.is_empty() {
+        sections.push(Section {
+            title: "Link",
+            rows: link,
+        });
+    }
 
     // Nothing has happened on a device that never had a stream: a block
     // of zeros would only look like measurements.
     let c = &d.counters;
-    if d.link.is_some() || *c != Counters::default() {
+    if words.link_numbers && (d.link.is_some() || *c != Counters::default()) {
         let bad = |n: u64| if n > 0 { Tone::Warn } else { Tone::Normal };
         let mut activity = vec![
             row("Packets sent", grouped(c.packets)),
@@ -724,7 +849,7 @@ pub fn card(d: &DeviceStatus, now: u64) -> Card {
         badge: upper_first(phase_text(d)),
         badge_tone: phase_tone(d.phase),
         summary,
-        stats: d.link.as_ref().map(stats).unwrap_or_default(),
+        stats: d.link.as_ref().map(|l| stats(p, l)).unwrap_or_default(),
         sections,
         note,
     }
@@ -739,17 +864,18 @@ fn upper_first(s: &str) -> String {
 }
 
 /// The cards of a state (none unless it is live with devices).
-pub fn cards(feed: &Feed) -> Vec<Card> {
+pub fn cards(p: Platform, feed: &Feed) -> Vec<Card> {
     match feed {
-        Feed::Live(s) => shown(s).map(|d| card(d, s.time_unix)).collect(),
+        Feed::Live(s) => shown(s).map(|d| card(p, d, s.time_unix)).collect(),
         _ => Vec::new(),
     }
 }
 
-/// The line at the bottom: the service.
-pub fn footer(feed: &Feed) -> String {
+/// The line at the bottom: the service, or where there is none, this
+/// program.
+pub fn footer(p: Platform, feed: &Feed) -> String {
     match feed {
-        Feed::Live(s) => {
+        Feed::Live(s) if p.words().service => {
             let mut parts = vec![format!(
                 "crossc service {}",
                 if s.service.version.is_empty() {
@@ -783,15 +909,20 @@ pub fn service_note(feed: &Feed) -> Option<(Tone, String)> {
 // ---------------------------------------------------------------------------
 
 /// Everything as plain text.
-pub fn report(feed: &Feed) -> String {
+pub fn report(p: Platform, feed: &Feed) -> String {
     use std::fmt::Write;
+    let words = p.words();
     let mut out = String::new();
     let _ = writeln!(out, "crossc status");
-    if let Some((_, title, text)) = headline(feed) {
+    if let Some((_, title, text)) = headline(p, feed) {
         let _ = writeln!(out, "{title}: {text}");
     }
     if let Feed::Live(s) = feed {
-        let _ = writeln!(out, "{} · status version {}", footer(feed), s.version);
+        let _ = if words.service {
+            writeln!(out, "{} · status version {}", footer(p, feed), s.version)
+        } else {
+            writeln!(out, "{} · from the PipeWire graph", footer(p, feed))
+        };
         if !s.service.log_dir.is_empty() {
             let _ = writeln!(out, "log: {}", s.service.log_dir);
         }
@@ -799,7 +930,7 @@ pub fn report(feed: &Feed) -> String {
             let _ = writeln!(out, "last service warning: {text}");
         }
         for d in &s.devices {
-            let c = card(d, s.time_unix);
+            let c = card(p, d, s.time_unix);
             let _ = writeln!(out);
             let _ = writeln!(out, "{} [{}] — {}", c.title, d.id, c.badge);
             if !c.summary.is_empty() {
@@ -815,7 +946,7 @@ pub fn report(feed: &Feed) -> String {
                     };
                 }
             }
-            if let Some(l) = &d.link {
+            if let Some(l) = d.link.as_ref().filter(|_| words.link_numbers) {
                 if !l.ladder_kbps.is_empty() {
                     let ladder: Vec<String> = l.ladder_kbps.iter().map(u32::to_string).collect();
                     let _ = writeln!(
@@ -923,8 +1054,8 @@ fn card_height(c: &Card) -> u32 {
 }
 
 /// The size the flyout wants for a state, logical pixels (width, height).
-pub fn flyout_size(feed: &Feed) -> (u32, u32) {
-    let cards = cards(feed);
+pub fn flyout_size(p: Platform, feed: &Feed) -> (u32, u32) {
+    let cards = cards(p, feed);
     if cards.is_empty() {
         return (COLUMN_WIDTH + 2 * PADDING, HEADLINE + FOOTER + 2 * PADDING);
     }

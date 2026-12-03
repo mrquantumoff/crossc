@@ -47,8 +47,11 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::{HSTRING, PCWSTR, w};
 
 use crate::args::{Args, flyout_args};
-use crate::view::{self, Feed, Glyph, Rect};
+use crate::click::{Click, click, menu_open};
+use crate::view::{self, Feed, Glyph, Platform, Rect};
 use crate::{autostart, demo, icon, source};
+
+const P: Platform = Platform::Windows;
 
 /// The notification icon's message to the window.
 const WM_TRAY: u32 = WM_APP + 1;
@@ -71,11 +74,6 @@ const CMD_COPY: usize = 2;
 const CMD_LOG: usize = 3;
 const CMD_AUTOSTART: usize = 4;
 const CMD_EXIT: usize = 5;
-
-/// A click this soon after the flyout closed is the click that closed it
-/// (the flyout closes when it loses focus, and clicking the icon takes the
-/// focus away): it must not open the flyout again.
-pub const REOPEN_GUARD: Duration = Duration::from_millis(400);
 
 /// The newest state from the client thread.
 static PENDING: Mutex<Option<Feed>> = Mutex::new(None);
@@ -122,34 +120,6 @@ pub fn filetime_to_unix_ms(ft: u64) -> u64 {
     (ft / 10_000).saturating_sub(11_644_473_600_000)
 }
 
-/// What a click on the icon does.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Click {
-    /// The flyout is open: close it.
-    Close,
-    /// The flyout closed this very moment, because of this click: nothing.
-    Nothing,
-    Open,
-}
-
-/// `running`: the flyout's process lives, and since when. `closed_ago`:
-/// how long ago the last one ended, if one did.
-pub fn click(running: Option<Duration>, closed_ago: Option<Duration>) -> Click {
-    if let Some(since) = running {
-        // The second click of a double click (or a key that repeats) must
-        // not close what the first one just opened.
-        if since < REOPEN_GUARD {
-            Click::Nothing
-        } else {
-            Click::Close
-        }
-    } else if closed_ago.is_some_and(|d| d < REOPEN_GUARD) {
-        Click::Nothing
-    } else {
-        Click::Open
-    }
-}
-
 /// Is `path` a plain local directory path ("X:\...")? The log folder comes
 /// from the pipe, and whatever serves the pipe must not get this program to
 /// open a network path or a shell namespace.
@@ -192,7 +162,7 @@ impl Tray {
     /// also when nothing seems to have changed (the icon was lost).
     fn refresh(&mut self, force: bool) {
         let glyph = view::glyph(&self.feed);
-        let tip = view::tooltip(&self.feed);
+        let tip = view::tooltip(P, &self.feed);
         let light = autostart::taskbar_is_light();
         // SAFETY: plain calls on our window.
         let px = unsafe { GetSystemMetricsForDpi(SM_CXSMICON, GetDpiForWindow(self.hwnd)) }.max(16);
@@ -316,13 +286,15 @@ impl Tray {
     /// A click on the icon (or "Open details").
     fn toggle_flyout(&mut self, from_menu: bool) {
         let (running, closed_ago) = self.flyout_state();
-        match click(running, closed_ago) {
-            Click::Close if from_menu => {} // it is open: that is what was asked for
+        let what = if from_menu {
+            menu_open(running)
+        } else {
+            click(running, closed_ago)
+        };
+        match what {
             Click::Close => self.close_flyout(),
-            // (From the menu, "nothing" with no flyout running is the
-            // guard against the click that closed it: the menu means open.)
-            Click::Nothing if !from_menu || running.is_some() => {}
-            Click::Nothing | Click::Open => {
+            Click::Nothing => {}
+            Click::Open => {
                 self.flyout = None;
                 // The icon's rectangle; if the shell does not tell, the
                 // pointer is on or near the icon.
@@ -459,7 +431,7 @@ fn show_menu(hwnd: HWND, x: i32, y: i32) {
         CMD_OPEN => {
             with(|t| t.toggle_flyout(true));
         }
-        CMD_COPY => copy_to_clipboard(hwnd, &view::report(&feed)),
+        CMD_COPY => copy_to_clipboard(hwnd, &view::report(P, &feed)),
         CMD_LOG => open_log_folder(hwnd, &feed),
         CMD_AUTOSTART => {
             if let Err(e) = autostart::set(autostart::RUN_KEY, &exe, !auto) {
@@ -525,8 +497,8 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                     with(|t| {
                         let elapsed = unix_ms().saturating_sub(t.demo_epoch);
                         let feed = match &t.args.demo_state {
-                            Some(name) => demo::state(name, elapsed),
-                            None => Some(demo::feed_at(elapsed)),
+                            Some(name) => demo::state(P, name, elapsed),
+                            None => Some(demo::feed_at(P, elapsed)),
                         };
                         if let Some(feed) = feed {
                             t.feed = feed;
@@ -713,23 +685,6 @@ pub fn run(args: Args) -> i32 {
 mod tests {
     use super::*;
     use crossc_status::{ServiceInfo, Snapshot};
-
-    #[test]
-    fn a_click_opens_closes_or_is_the_click_that_closed() {
-        let long = Some(Duration::from_secs(5));
-        assert_eq!(click(None, None), Click::Open);
-        assert_eq!(click(long, None), Click::Close);
-        assert_eq!(click(long, Some(Duration::ZERO)), Click::Close);
-        // A double click: the second one finds the flyout just started.
-        assert_eq!(
-            click(Some(Duration::from_millis(120)), None),
-            Click::Nothing
-        );
-        assert_eq!(click(Some(REOPEN_GUARD), None), Click::Close);
-        assert_eq!(click(None, Some(Duration::from_millis(30))), Click::Nothing);
-        assert_eq!(click(None, Some(REOPEN_GUARD)), Click::Open);
-        assert_eq!(click(None, Some(Duration::from_secs(60))), Click::Open);
-    }
 
     #[test]
     fn filetime_conversion() {

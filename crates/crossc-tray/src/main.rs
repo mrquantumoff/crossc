@@ -1,35 +1,47 @@
-//! crossc-tray: an icon in the notification area that shows what the
-//! crossc service is sending to the Galaxy Buds, and a flyout with the
-//! details.
+//! crossc-tray: an icon in the notification area that shows what crossc
+//! is sending to the Galaxy Buds, and a flyout with the details.
 //!
-//! It runs as the logged-on user, not elevated. Everything it shows comes
-//! from the service over the status pipe (`crossc-status`); it never
-//! touches the driver, the service or HKEY_LOCAL_MACHINE.
+//! It runs as the logged-on user, not elevated. On Windows everything it
+//! shows comes from the service over the status pipe (`crossc-status`); it
+//! never touches the driver, the service or HKEY_LOCAL_MACHINE. On Linux
+//! there is no service: crossc is a codec plugin inside PipeWire, and what
+//! is shown is read off the PipeWire graph (`crossc-pipewire`).
 //!
 //! * `view`: state in, text out (which icon, tooltip, cards, clipboard
-//!   text, where the flyout goes). Pure.
+//!   text, where the flyout goes). Pure, and the one place that words
+//!   things, per platform.
 //! * `icon`: the icon's pixels, drawn in code.
-//! * `tray` (Windows): the icon, its menu, starting the flyout.
-//! * `flyout` (Windows): the details window (GPUI), a process of its own
-//!   that lives only while it is open.
-//! * `source` (Windows): the connection to the service.
-//! * `autostart`: the "Start with Windows" value under HKCU.
-//! * `demo`: made-up states for looking at all of it without the service.
+//! * `tray`: the icon, its menu, starting the flyout (Win32, or a
+//!   StatusNotifierItem on Linux).
+//! * `flyout`: the details window (GPUI), a process of its own that lives
+//!   only while it is open.
+//! * `source`: where the states come from (the service's pipe, or the
+//!   PipeWire graph).
+//! * `click`: what a click on the icon does to the flyout.
+//! * `autostart`: starting at logon (HKCU Run value, or XDG autostart).
+//! * `demo`: made-up states for looking at all of it without buds.
 //! * `args`: the command line (see there for the hidden switches).
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
-// The pure modules are complete on every platform; without the windows that use them, parts are unused there.
+// The pure modules are complete on every platform; what only the other one's windows use is unused here.
 #![cfg_attr(not(windows), allow(dead_code))]
 
 mod args;
 mod autostart;
+mod click;
 mod demo;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 mod flyout;
 mod icon;
 #[cfg(windows)]
 mod source;
+#[cfg(target_os = "linux")]
+#[path = "source_linux.rs"]
+mod source;
 #[cfg(windows)]
+mod tray;
+#[cfg(target_os = "linux")]
+#[path = "tray_linux.rs"]
 mod tray;
 mod view;
 
@@ -44,16 +56,18 @@ fn attach_parent_console() {
     }
 }
 
-/// `--print-once`: one status as text. 0: there was one.
-#[cfg(windows)]
-fn print_once(args: &args::Args) -> i32 {
-    use crossc_status::pipe::read_once;
-    use std::time::Duration;
-    attach_parent_console();
-    let feed = if args.demo {
+/// The state `--print-once` prints: a demo state, or what the source says
+/// right now.
+#[cfg(any(windows, target_os = "linux"))]
+fn feed_once(args: &args::Args) -> view::Feed {
+    if args.demo {
         let name = args.demo_state.as_deref().unwrap_or("uhq");
-        demo::state(name, 0).unwrap_or(view::Feed::Connecting)
-    } else {
+        return demo::state(view::Platform::HOST, name, 0).unwrap_or(view::Feed::Connecting);
+    }
+    #[cfg(windows)]
+    {
+        use crossc_status::pipe::read_once;
+        use std::time::Duration;
         let trust = source::trust(args.pipe.as_deref());
         let pipe = args.pipe.as_deref().unwrap_or(crossc_status::PIPE_NAME);
         match read_once(pipe, Duration::from_secs(5), trust) {
@@ -63,9 +77,40 @@ fn print_once(args: &args::Args) -> i32 {
                 None => view::Feed::Connecting,
             },
         }
-    };
-    print!("{}", view::report(&feed));
+    }
+    #[cfg(target_os = "linux")]
+    source::read_once()
+}
+
+/// `--print-once`: one status as text. 0: there was one.
+#[cfg(any(windows, target_os = "linux"))]
+fn print_once(args: &args::Args) -> i32 {
+    #[cfg(windows)]
+    attach_parent_console();
+    let feed = feed_once(args);
+    print!("{}", view::report(view::Platform::HOST, &feed));
     i32::from(!matches!(feed, view::Feed::Live(_)))
+}
+
+/// `--autostart on|off`: 0 when the start at login is as asked.
+#[cfg(any(windows, target_os = "linux"))]
+fn set_autostart(on: bool) -> i32 {
+    let Ok(exe) = std::env::current_exe() else {
+        return 1;
+    };
+    #[cfg(windows)]
+    let done = autostart::set(autostart::RUN_KEY, &exe, on);
+    #[cfg(target_os = "linux")]
+    let done = autostart::dir()
+        .ok_or_else(|| "no home directory to put the autostart entry in".to_string())
+        .and_then(|dir| autostart::set(&dir, &exe, on));
+    match done {
+        Ok(()) => 0,
+        Err(e) => {
+            eprintln!("crossc-tray: {e}");
+            1
+        }
+    }
 }
 
 /// `--dump-icons FILE`: every icon state at three sizes, on a dark and a
@@ -100,7 +145,7 @@ fn dump_icons(path: &str) -> i32 {
     i32::from(dark.is_err() || light.is_err())
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 fn main() {
     let argv: Vec<String> = std::env::args().skip(1).collect();
     let args = args::parse(&argv);
@@ -109,16 +154,17 @@ fn main() {
         args::Role::Flyout => flyout::run(args),
         args::Role::PrintOnce => print_once(&args),
         args::Role::DumpIcons(path) => dump_icons(&path),
+        args::Role::Autostart(on) => set_autostart(on),
     };
     std::process::exit(code);
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "linux")))]
 fn main() {
     let argv: Vec<String> = std::env::args().skip(1).collect();
     if let args::Role::DumpIcons(path) = args::parse(&argv).role {
         std::process::exit(dump_icons(&path));
     }
-    eprintln!("crossc-tray runs on Windows only");
+    eprintln!("crossc-tray runs on Windows and Linux only");
     std::process::exit(1);
 }
