@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Installs crossc on Linux: the PipeWire SSC codec plugin and crossc-cli.
+# Installs crossc on Linux: the PipeWire SSC codec plugin, crossc-cli and the crossc-tray icon.
 #
 #   curl -fsSL https://raw.githubusercontent.com/mrquantumoff/crossc/master/linux/install.sh | bash
 #
@@ -7,14 +7,15 @@
 #   install.sh --version v0.4.0     that release
 #   install.sh --local DIR          an extracted release in DIR (what `crossc-cli update` runs)
 #   install.sh --from-source [DIR]  build the crossc checkout in DIR (default: the one holding this script)
-#   install.sh --uninstall          also removes the UHQ auto service and its 96 kHz rule
+#   install.sh --uninstall          also removes the UHQ auto service, its 96 kHz rule and the tray's autostart
 #   --uhq auto|on|off               then run `crossc-cli uhq <mode>`: UHQ 96 kHz automatically for
 #                                   audio above 48 kHz, always, or never (HiFi 48 kHz)
+#   --tray-autostart                start the crossc-tray icon at every login
 #   --no-restart                    leave PipeWire running; the plugin loads at its next start
 #
 # Root is needed only to write system directories; the script asks sudo for that step. CROSSC_REPO=owner/name
-# picks another GitHub repository, PREFIX (default /usr/local) where crossc-cli goes, SPA_DIR PipeWire's
-# SPA plugin directory (default: found automatically).
+# picks another GitHub repository, PREFIX (default /usr/local) where crossc-cli and crossc-tray go, SPA_DIR
+# PipeWire's SPA plugin directory (default: found automatically).
 
 set -euo pipefail
 
@@ -152,6 +153,45 @@ setup_uhq() {
     fi
 }
 
+TRAY_ENTRY="autostart/crossc-tray.desktop"
+
+# The tray icon is optional: releases before it had none, and a source build may lack what it needs.
+install_tray() {
+    local dir="$1" bin="$PREFIX/bin/crossc-tray" apps="$PREFIX/share/applications"
+    [ -f "$dir/crossc-tray" ] || return 0
+    in_dir "$PREFIX/bin" install -Dm755 "$dir/crossc-tray" "$bin"
+    if [ -f "$dir/crossc-tray.desktop" ]; then
+        in_dir "$apps" install -Dm644 "$dir/crossc-tray.desktop" "$apps/crossc-tray.desktop"
+    fi
+    if [ "$TRAY_AUTOSTART" = 1 ]; then
+        as_user "$bin" --autostart on && say "crossc-tray starts at login" ||
+            warn "could not set up the autostart; run as your user: crossc-tray --autostart on"
+    fi
+    if pgrep -x crossc-tray >/dev/null 2>&1; then
+        say "crossc-tray is running the previous version until it is restarted (its menu: Exit)"
+    else
+        say "tray icon: run crossc-tray, or start \"crossc tray\" from the application menu"
+    fi
+}
+
+remove_tray() {
+    local cfg bin="$PREFIX/bin/crossc-tray" entry="$PREFIX/share/applications/crossc-tray.desktop"
+    if cfg="$(user_config)"; then
+        as_user pkill -x crossc-tray >/dev/null 2>&1 || true
+        if [ -f "$cfg/$TRAY_ENTRY" ]; then
+            as_user rm -f "$cfg/$TRAY_ENTRY"
+            say "removed the tray's autostart entry"
+        fi
+    fi
+    if [ -f "$bin" ]; then
+        in_dir "$PREFIX/bin" rm -f "$bin"
+        say "removed $bin"
+    fi
+    if [ -f "$entry" ]; then
+        in_dir "$PREFIX/share/applications" rm -f "$entry"
+    fi
+}
+
 remove_uhq() {
     local cfg
     cfg="$(user_config)" || return 0
@@ -189,6 +229,7 @@ loads the plugin and skips it if it does not match. If no SSC profile shows up, 
     in_dir "$PREFIX/bin" install -Dm755 "$dir/crossc-cli" "$PREFIX/bin/crossc-cli"
     restart_pipewire
     setup_uhq
+    install_tray "$dir"
 }
 
 arch_name() {
@@ -238,6 +279,12 @@ build_and_install() {
     trap 'rm -rf "$tmp"' EXIT
     cp "$src/linux/target/release/libspa_codec_bluez5_ssc.so" "$tmp/libspa-codec-bluez5-$slot.so"
     cp "$src/target/release/crossc-cli" "$tmp/crossc-cli"
+    # The tray's window toolkit needs libxkbcommon and libxcb headers; without them the rest still installs.
+    if cargo build --release --locked -p crossc-tray --manifest-path "$src/Cargo.toml"; then
+        cp "$src/target/release/crossc-tray" "$src/linux/crossc-tray.desktop" "$tmp/"
+    else
+        warn "crossc-tray did not build (see linux/README.md for what it needs); installing without the tray icon"
+    fi
     sed -n 's/^version = "\(.*\)"/\1/p' "$src/linux/spa-codec-ssc/Cargo.toml" | head -n1 >"$tmp/VERSION"
     find "$src/linux/pipewire" -mindepth 1 -maxdepth 1 -type d -printf '%f\n' | sort -V | tail -n1 >"$tmp/PIPEWIRE_VERSION"
     install_dir "$tmp"
@@ -258,6 +305,7 @@ uninstall() {
         say "removed $PREFIX/bin/crossc-cli"
     fi
     [ "$removed" = 1 ] || say "no crossc plugin installed"
+    remove_tray
     remove_uhq
     restart_pipewire
 }
@@ -265,6 +313,7 @@ uninstall() {
 ACTION=""
 ARG=""
 NO_RESTART=0
+TRAY_AUTOSTART=0
 UHQ=
 while [ $# -gt 0 ]; do
     case "$1" in
@@ -276,12 +325,13 @@ while [ $# -gt 0 ]; do
             ;;
         --uninstall) ACTION=uninstall ;;
         --no-restart) NO_RESTART=1 ;;
+        --tray-autostart) TRAY_AUTOSTART=1 ;;
         --uhq)
             UHQ="${2:?--uhq needs auto, on or off}"
             case "$UHQ" in auto | on | off) ;; *) die "--uhq takes auto, on or off" ;; esac
             shift
             ;;
-        -h | --help) sed -n '2,18s/^# \{0,1\}//p' "${BASH_SOURCE[0]}" 2>/dev/null || true; exit 0 ;;
+        -h | --help) sed -n '2,19s/^# \{0,1\}//p' "${BASH_SOURCE[0]}" 2>/dev/null || true; exit 0 ;;
         *) die "unknown option $1 (see --help)" ;;
     esac
     shift

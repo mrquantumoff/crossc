@@ -5,7 +5,8 @@
 #   make install     install as $(SPA_DIR)/bluez5/libspa-codec-bluez5-$(SLOT).so (DESTDIR for packaging)
 #   make dist PW_SRC=<PipeWire $(PW_VERSION) checkout>
 #                    release tarball target/dist/crossc-linux-<version>-x86_64.tar.gz (+ .sha256) with the
-#                    plugin for both slots, crossc-cli, install.sh; built against that PipeWire's headers
+#                    plugin for both slots, crossc-cli, crossc-tray, install.sh; built against that
+#                    PipeWire's headers
 
 SPA_DIR   ?= $(shell pkg-config --variable=plugindir libspa-0.2 2>/dev/null || echo /usr/lib/spa-0.2)
 SPA_AUDIO ?= $(shell pkg-config --variable=includedir libspa-0.2 2>/dev/null || echo /usr/include)/spa-0.2/spa/param/bluetooth/audio.h
@@ -62,8 +63,8 @@ dist:
 	cp $(LIB) $(DIST)/$(DIST_NAME)/libspa-codec-bluez5-lc3plus.so
 	SSC_CODEC_SLOT=ssc SSC_SPA_INCLUDE="$(abspath $(DIST))/pw-ssc/spa/include" $(CARGO) build --release --locked -p spa-codec-bluez5-ssc
 	cp $(LIB) $(DIST)/$(DIST_NAME)/libspa-codec-bluez5-ssc.so
-	$(CARGO) build --release --locked -p crossc-cli --manifest-path ../Cargo.toml
-	cp ../target/release/crossc-cli install.sh README.md $(DIST)/$(DIST_NAME)/
+	$(CARGO) build --release --locked -p crossc-cli -p crossc-tray --manifest-path ../Cargo.toml
+	cp ../target/release/crossc-cli ../target/release/crossc-tray crossc-tray.desktop install.sh README.md $(DIST)/$(DIST_NAME)/
 	echo "$(VERSION)" > $(DIST)/$(DIST_NAME)/VERSION
 	echo "$(PW_VERSION)" > $(DIST)/$(DIST_NAME)/PIPEWIRE_VERSION
 	tar -C $(DIST) --owner=0 --group=0 -czf $(DIST)/$(DIST_NAME).tar.gz $(DIST_NAME)

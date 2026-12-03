@@ -125,13 +125,13 @@ jobs:
           # Only a hand-over to the jobs below; the release assets are the copy that is kept.
           retention-days: "1"
 
-  # The Linux tarball (PipeWire plugin for both codec slots, crossc-cli, install.sh). ubuntu-22.04 for an
-  # old glibc, so crossc-cli runs on older distributions too.
+  # The Linux tarball (PipeWire plugin for both codec slots, crossc-cli, crossc-tray, install.sh). ubuntu-22.04
+  # for an old glibc, so crossc-cli and crossc-tray run on older distributions too.
   linux:
     name: linux ${{ needs.build.outputs.tag }}
     needs: build
     runs-on: ubuntu-22.04
-    timeout-minutes: 30
+    timeout-minutes: 45
     env:
       VERSION: ${{ needs.build.outputs.version }}
     steps:
@@ -146,7 +146,9 @@ jobs:
 
       - name: Build the tarball
         run: |
-          sudo apt-get update -q && sudo apt-get install -yq --no-install-recommends clang libclang-dev
+          # libxkbcommon and libxcb: what gpui (crossc-tray's details window) links against.
+          sudo apt-get update -q && sudo apt-get install -yq --no-install-recommends clang libclang-dev \
+            libxkbcommon-dev libxkbcommon-x11-dev libxcb1-dev
           ver="$(ls linux/pipewire | grep -E '^[0-9]')"
           git clone -q --depth 1 --branch "$ver" https://gitlab.freedesktop.org/pipewire/pipewire.git "$RUNNER_TEMP/pipewire"
           plugin="$(sed -n 's/^version = "\(.*\)"/\1/p' linux/spa-codec-ssc/Cargo.toml | head -n1)"

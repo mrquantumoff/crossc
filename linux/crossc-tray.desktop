@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=crossc tray
+Comment=Shows what crossc streams to the Galaxy Buds
+Exec=crossc-tray
+Icon=audio-headphones
+Terminal=false
+Categories=AudioVideo;Audio;
