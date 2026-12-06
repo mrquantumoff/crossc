@@ -69,7 +69,6 @@ use crate::driver::{Driver, DriverChannel, Interest, LinkProbe, PcmChunk, Wake};
 use crate::log::{Level, Log, RateLimit};
 use crate::media::{self, Choice, INT_SEID, StepError};
 use crate::pace::Clock;
-use crate::pcm::InputKind;
 use crate::peer::{LocalStream, PeerEvent};
 use crate::plan::{Plan, SscMode, select_plan};
 use crate::rtp::media_mtu_limit;
@@ -667,11 +666,20 @@ impl<D: Driver, P: LinkProbe, K: Clock> Session<D, P, K> {
         if self.fsync.check(now, self.audio.stream, self.audio.format)
             && let Some(t) = self.fsync.applying()
         {
-            self.warn(&format!(
-                "Windows still renders at {} although the driver default is now {}: UHQ through the Windows device is a known issue in this release (see the README)",
+            let still = format!(
+                "Windows still renders at {} although the driver default is now {}",
                 short(self.audio.format),
                 short(t)
-            ));
+            );
+            match self.link.as_ref().map(|l| l.plan) {
+                Some(p) if self.keeps_uhq(&p) && p.resample_to.is_some() => self.info(&format!(
+                    "{still}: resampled to {} for the buds (see the README)",
+                    p.mode.name()
+                )),
+                _ => self.warn(&format!(
+                    "{still}: UHQ through the Windows device is a known issue in this release (see the README)"
+                )),
+            }
         }
     }
 
@@ -1224,6 +1232,15 @@ impl<D: Driver, P: LinkProbe, K: Clock> Session<D, P, K> {
     }
 
     fn linked(&mut self, link: &mut Link<D>) -> Flow {
+        // Kept on UHQ at another endpoint rate, and 96 kHz is no longer the
+        // Windows choice (it changed after the endpoint did): by the
+        // endpoint format now.
+        if link.plan.mode == SscMode::Uhq
+            && link.fmt.sample_rate != SscMode::Uhq.sample_rate()
+            && !self.keeps_uhq(&link.plan)
+        {
+            return self.on_format(link, link.fmt);
+        }
         let now = self.clock.now();
         let running = self.audio.stream == StreamState::Running;
         // Things that are due now.
@@ -1479,32 +1496,32 @@ impl<D: Driver, P: LinkProbe, K: Clock> Session<D, P, K> {
         Flow::Keep
     }
 
+    /// Whether a link with `plan` stays UHQ whatever rate the endpoint
+    /// has: while it is UHQ and 96 kHz is still the Windows device format.
+    /// Windows may render at 48 kHz although 96 kHz is chosen (README,
+    /// Known issues); that is resampled to 96 kHz rather than the link
+    /// renegotiated as HiFi. A 48 kHz choice in sound settings, or no
+    /// Windows format known, goes by the endpoint format as usual.
+    fn keeps_uhq(&self, plan: &Plan) -> bool {
+        let uhq = SscMode::Uhq.sample_rate();
+        plan.mode == SscMode::Uhq && self.fsync.windows().is_some_and(|w| w.sample_rate == uhq)
+    }
+
     /// The endpoint's format is no longer the one the link was built for.
     fn on_format(&mut self, link: &mut Link<D>, fmt: PcmFormat) -> Flow {
-        // Windows can report or reopen this endpoint at 48 kHz after the
-        // service has already negotiated UHQ. Keep that UHQ link and resample
-        // the actual input up to the UHQ encoder rate. Otherwise the transient
-        // engine choice tears down UHQ and immediately renegotiates HiFi.
-        if link.plan.mode == SscMode::Uhq && fmt.sample_rate != 96_000 {
-            let mut plan = link.plan;
-            plan.resample_to = Some(96_000);
-            plan.input = InputKind::I24;
-            self.info(&format!(
-                "endpoint format is now {}: keeping UHQ 96 kHz/24 and resampling input",
-                fmt_format(fmt)
-            ));
-            link.pipe.retarget(fmt, &plan);
-            link.fmt = fmt;
-            return Flow::Keep;
-        }
-        let mut plan = match select_plan(fmt, link.sep.flags, &self.settings) {
-            Ok(p) => p,
-            Err(e) => return down(format!("endpoint format changed: {e}"), true),
+        let plan = if fmt.is_valid() && self.keeps_uhq(&link.plan) {
+            link.plan.fed_from(fmt)
+        } else {
+            let mut plan = match select_plan(fmt, link.sep.flags, &self.settings) {
+                Ok(p) => p,
+                Err(e) => return down(format!("endpoint format changed: {e}"), true),
+            };
+            // Compare like with like: the MTU may have lowered the bitrate.
+            if let Err(e) = plan.fit_mtu(link.mtu_limit) {
+                return down(e, true);
+            }
+            plan
         };
-        // Compare like with like: the MTU may have lowered the bitrate.
-        if let Err(e) = plan.fit_mtu(link.mtu_limit) {
-            return down(e, true);
-        }
         if plan.same_stream(&link.plan) {
             self.info(&format!(
                 "endpoint format is now {}: same stream, {}",

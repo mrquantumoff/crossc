@@ -59,8 +59,10 @@ run yet.
 
 * **UHQ (96 kHz) is not used by the Windows playback device.** Choosing
   *24 bit, 96000 Hz* in sound settings is saved, and the driver takes it as its
-  default format, but Windows keeps rendering at 48 kHz, so the buds get HiFi.
-  Restarting the device did not change it either. Under investigation; see
+  default format, but Windows keeps rendering at 48 kHz. While 96 kHz is the
+  choice, a UHQ link stays UHQ and that 48 kHz audio is resampled to 96 kHz
+  (nothing above what 48 kHz carries reaches the buds); choose *24 bit,
+  48000 Hz* for HiFi. Restarting the device did not change it either. Under investigation; see
   [docs/SETUP.md](docs/SETUP.md) section 17. UHQ itself works: `crossc-cli play`
   streams 96 kHz to the buds directly.
 

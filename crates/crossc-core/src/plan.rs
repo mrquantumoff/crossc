@@ -115,6 +115,13 @@ impl Plan {
             && self.bitrate == other.bitrate
             && self.frames_per_packet == other.frames_per_packet
     }
+    /// This stream fed from endpoint format `fmt` instead: the same AVDTP
+    /// configuration ([`Self::same_stream`]), the input converted to the
+    /// mode's rate and depth.
+    pub fn fed_from(mut self, fmt: PcmFormat) -> Plan {
+        (self.resample_to, self.input) = conversion(fmt, self.mode);
+        self
+    }
     /// Lower the bitrate until a packet fits `limit` bytes. `Ok(Some(old))`
     /// if it was lowered, `Err` if not even the lowest rate fits.
     pub fn fit_mtu(&mut self, limit: usize) -> Result<Option<Bitrate>, String> {
@@ -199,13 +206,7 @@ pub fn select_plan(fmt: PcmFormat, caps: SscFlags, s: &Settings) -> Result<Plan,
     } else {
         return Err(PlanError::NoMode(caps.0));
     };
-    let resample_to = (fmt.sample_rate != mode.sample_rate()).then_some(mode.sample_rate());
-    let input = match resample_to {
-        // The resampler works in floating point; its output is quantised
-        // to the mode's depth.
-        Some(_) if mode.hires() => InputKind::I24,
-        _ => InputKind::for_format(fmt, mode.hires()),
-    };
+    let (resample_to, input) = conversion(fmt, mode);
     Ok(Plan {
         mode,
         // Never a bit the sink does not offer (drops 0x08 where it is absent).
@@ -216,6 +217,19 @@ pub fn select_plan(fmt: PcmFormat, caps: SscFlags, s: &Settings) -> Result<Plan,
         resample_to,
         input,
     })
+}
+
+/// How `fmt` reaches the encoder of `mode`: the rate it is resampled to
+/// first (if any) and the encoder input.
+fn conversion(fmt: PcmFormat, mode: SscMode) -> (Option<u32>, InputKind) {
+    let resample_to = (fmt.sample_rate != mode.sample_rate()).then_some(mode.sample_rate());
+    let input = match resample_to {
+        // The resampler works in floating point; its output is quantised
+        // to the mode's depth.
+        Some(_) if mode.hires() => InputKind::I24,
+        _ => InputKind::for_format(fmt, mode.hires()),
+    };
+    (resample_to, input)
 }
 
 #[cfg(test)]
