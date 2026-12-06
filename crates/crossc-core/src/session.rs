@@ -352,6 +352,15 @@ fn fail(msg: impl Into<String>) -> Fail {
     }
 }
 
+/// Why the link is looked at again ([`Session::reformat`]).
+#[derive(Clone, Copy)]
+enum Cause {
+    /// The endpoint format changed.
+    Endpoint,
+    /// The Windows device format changed to this, the endpoint's not.
+    Choice(PcmFormat),
+}
+
 fn fmt_format(f: PcmFormat) -> String {
     format!(
         "{} Hz, {} ch, {}-bit in {}",
@@ -418,6 +427,9 @@ pub struct Session<D: Driver, P: LinkProbe, K: Clock> {
     formats: Option<Box<dyn FormatSource>>,
     /// What to do about it.
     fsync: FormatSync,
+    /// The Windows device format last read; a reading of none (the
+    /// endpoint not found for a moment) leaves it ([`Self::keeps_uhq`]).
+    choice: Option<PcmFormat>,
 }
 
 impl<D: Driver, P: LinkProbe, K: Clock> Session<D, P, K> {
@@ -461,6 +473,7 @@ impl<D: Driver, P: LinkProbe, K: Clock> Session<D, P, K> {
             reason: String::new(),
             formats: None,
             fsync: FormatSync::new(),
+            choice: None,
         }
     }
 
@@ -624,6 +637,7 @@ impl<D: Driver, P: LinkProbe, K: Clock> Session<D, P, K> {
         if src.changed() {
             let f = src.current();
             self.fsync.report(f);
+            self.choice = f.or(self.choice);
         }
         let Some((_, protocol)) = self.driver else {
             return;
@@ -1235,11 +1249,12 @@ impl<D: Driver, P: LinkProbe, K: Clock> Session<D, P, K> {
         // Kept on UHQ at another endpoint rate, and 96 kHz is no longer the
         // Windows choice (it changed after the endpoint did): by the
         // endpoint format now.
-        if link.plan.mode == SscMode::Uhq
+        if let Some(w) = self.choice
+            && link.plan.mode == SscMode::Uhq
             && link.fmt.sample_rate != SscMode::Uhq.sample_rate()
             && !self.keeps_uhq(&link.plan)
         {
-            return self.on_format(link, link.fmt);
+            return self.reformat(link, link.fmt, Cause::Choice(w));
         }
         let now = self.clock.now();
         let running = self.audio.stream == StreamState::Running;
@@ -1491,7 +1506,7 @@ impl<D: Driver, P: LinkProbe, K: Clock> Session<D, P, K> {
         self.note_state(s);
         link.pipe.set_gain(self.volume.gain, false);
         if s.format.is_valid() && s.format != link.fmt {
-            return self.on_format(link, s.format);
+            return self.reformat(link, s.format, Cause::Endpoint);
         }
         Flow::Keep
     }
@@ -1501,20 +1516,35 @@ impl<D: Driver, P: LinkProbe, K: Clock> Session<D, P, K> {
     /// Windows may render at 48 kHz although 96 kHz is chosen (README,
     /// Known issues); that is resampled to 96 kHz rather than the link
     /// renegotiated as HiFi. A 48 kHz choice in sound settings, or no
-    /// Windows format known, goes by the endpoint format as usual.
+    /// Windows format ever read, goes by the endpoint format as usual.
+    /// Only the link that is UHQ is kept: a new one is planned for the
+    /// endpoint format.
     fn keeps_uhq(&self, plan: &Plan) -> bool {
         let uhq = SscMode::Uhq.sample_rate();
-        plan.mode == SscMode::Uhq && self.fsync.windows().is_some_and(|w| w.sample_rate == uhq)
+        plan.mode == SscMode::Uhq && self.choice.is_some_and(|w| w.sample_rate == uhq)
     }
 
-    /// The endpoint's format is no longer the one the link was built for.
-    fn on_format(&mut self, link: &mut Link<D>, fmt: PcmFormat) -> Flow {
+    /// The link is no longer right for endpoint format `fmt`, for `cause`.
+    fn reformat(&mut self, link: &mut Link<D>, fmt: PcmFormat, cause: Cause) -> Flow {
+        let what = match cause {
+            Cause::Endpoint => format!("endpoint format is now {}", fmt_format(fmt)),
+            Cause::Choice(w) => format!(
+                "Windows device format is now {} (endpoint at {})",
+                short(w),
+                fmt_format(fmt)
+            ),
+        };
         let plan = if fmt.is_valid() && self.keeps_uhq(&link.plan) {
             link.plan.fed_from(fmt)
         } else {
             let mut plan = match select_plan(fmt, link.sep.flags, &self.settings) {
                 Ok(p) => p,
-                Err(e) => return down(format!("endpoint format changed: {e}"), true),
+                Err(e) => {
+                    return match cause {
+                        Cause::Endpoint => down(format!("endpoint format changed: {e}"), true),
+                        Cause::Choice(_) => down(format!("{what}: {e}"), true),
+                    };
+                }
             };
             // Compare like with like: the MTU may have lowered the bitrate.
             if let Err(e) = plan.fit_mtu(link.mtu_limit) {
@@ -1523,19 +1553,14 @@ impl<D: Driver, P: LinkProbe, K: Clock> Session<D, P, K> {
             plan
         };
         if plan.same_stream(&link.plan) {
-            self.info(&format!(
-                "endpoint format is now {}: same stream, {}",
-                fmt_format(fmt),
-                plan.describe()
-            ));
+            self.info(&format!("{what}: same stream, {}", plan.describe()));
             link.pipe.retarget(fmt, &plan);
             link.plan = plan;
             link.fmt = fmt;
             return Flow::Keep;
         }
         self.info(&format!(
-            "endpoint format is now {}: reconfiguring ({} -> {})",
-            fmt_format(fmt),
+            "{what}: reconfiguring ({} -> {})",
             link.plan.mode.name(),
             plan.mode.name()
         ));
@@ -1606,7 +1631,7 @@ impl<D: Driver, P: LinkProbe, K: Clock> Session<D, P, K> {
         // The chunk's own format is what counts; the state event for a
         // format change may still be on its way.
         if h.format != link.fmt {
-            match self.on_format(link, h.format) {
+            match self.reformat(link, h.format, Cause::Endpoint) {
                 Flow::Keep => {}
                 other => return other,
             }

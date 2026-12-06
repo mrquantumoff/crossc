@@ -3464,10 +3464,33 @@ fn choosing_48k_in_windows_takes_a_kept_uhq_link_to_hifi() {
             1,
             "{ctx}"
         );
-        // Reconfigured as soon as both had changed.
-        let t = r.log.find("reconfiguring")[0].0;
-        assert_eq!(t, (endpoint.max(choice) * 1000.0) as u64, "{ctx}");
+        // Reconfigured as soon as both had changed, for what changed last.
+        let why = r.log.find("reconfiguring");
+        assert_eq!(why[0].0, (endpoint.max(choice) * 1000.0) as u64, "{ctx}");
+        let last = if choice > endpoint {
+            "Windows device format is now 48000 Hz/24 (endpoint at 48000 Hz, 2 ch, 24-bit in 32): reconfiguring"
+        } else {
+            "endpoint format is now 48000 Hz, 2 ch, 24-bit in 32: reconfiguring"
+        };
+        assert!(why[0].1.contains(last), "{why:?}");
     }
+}
+
+#[test]
+fn a_moment_without_a_windows_format_keeps_the_uhq_link() {
+    // The endpoint not found for a moment (Windows rewriting its
+    // properties) is no choice of 48 kHz.
+    let mut r = rig_uhq_chosen();
+    // The endpoint moves to 48 kHz meanwhile.
+    r.stream(1.0, Running, FMT_96K_24)
+        .at(1.4, |s| s.set_windows_format(None))
+        .stream(1.5, Running, FMT_48K_24)
+        .at(1.9, |s| s.set_windows_format(Some(FMT_96K_24)))
+        .stream(2.5, Paused, FMT_48K_24);
+    r.run_to(3.0);
+    assert_eq!(r.configs(), [0x0A], "{}", r.log.text());
+    assert_eq!(r.cmds(), ["SET_CONFIG", "OPEN", "START", "CLOSE"]);
+    assert!(r.packets().iter().all(|x| x.len() == 672));
 }
 
 #[test]

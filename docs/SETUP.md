@@ -2020,8 +2020,9 @@ service warns when this is the case:
 ... WARN  [AABBCCDDEEFF] Windows still renders at 48000 Hz/24 although the driver default is now 96000 Hz/24: UHQ through the Windows device is a known issue in this release (see the README)
 ```
 
-A link that is already UHQ stays UHQ while 96000 Hz is the choice: the
-48 kHz audio is resampled to 96 kHz, and the service says so instead:
+A link that is already UHQ stays UHQ while 96000 Hz is the choice (a link
+set up anew while Windows renders 48 kHz is HiFi): the 48 kHz audio is
+resampled to 96 kHz, and the service says so instead:
 
 ```
 ... INFO  [AABBCCDDEEFF] Windows still renders at 48000 Hz/24 although the driver default is now 96000 Hz/24: resampled to UHQ 96 kHz/24 for the buds (see the README)

@@ -4,7 +4,9 @@
 //! The first reading is taken in [`FormatWatch::start`], before any audio
 //! flows, so the session has the format on its first step, before it
 //! attaches the driver (and sets the driver default right after attaching,
-//! not whenever a thread's first reading lands). From then on a helper
+//! not whenever a thread's first reading lands). That costs the caller (the
+//! session thread) one registry read per start, an enumeration of the
+//! render endpoints at most, before any audio. From then on a helper
 //! thread does the registry work, so the session thread, which paces the
 //! audio, never enumerates keys while it does: the thread waits for a change
 //! notification on [`RENDER_KEY`] (`RegNotifyChangeKeyValue`, whole subtree,
