@@ -1,8 +1,12 @@
 //! The Windows device format of one crossc device's endpoint, watched in
 //! the registry ([`crate::winformat`] says where and why there).
 //!
-//! A helper thread does the registry work, so the session thread, which
-//! paces the audio, never enumerates keys: it waits for a change
+//! The first reading is taken in [`FormatWatch::start`], before any audio
+//! flows, so the session has the format on its first step, before it
+//! attaches the driver (and sets the driver default right after attaching,
+//! not whenever a thread's first reading lands). From then on a helper
+//! thread does the registry work, so the session thread, which paces the
+//! audio, never enumerates keys while it does: the thread waits for a change
 //! notification on [`RENDER_KEY`] (`RegNotifyChangeKeyValue`, whole subtree,
 //! names and values), re-arms it, reads the endpoint's format again and,
 //! only if the parsed format differs from the last one, publishes it and
@@ -100,24 +104,19 @@ impl FormatWatch {
             wake: WakeEvent(Arc::new(event(true)?)),
         });
         let stop = Arc::new(event(true)?);
-
-        // Seed the first value before the session can attach the driver. The
-        // watcher thread still owns subsequent changes, but leaving this read
-        // entirely asynchronous lets Windows open the endpoint's old 48 kHz
-        // default before the service has had a chance to select 96 kHz.
-        // `None` is a valid initial result: the thread below will publish the
-        // endpoint when it appears or becomes usable.
+        // The first reading (see the module docs). The thread goes on from
+        // it; if the key does not open here, the thread takes the first
+        // reading itself.
+        let mut seen = Seen::default();
         if let Ok(key) = open_render_key() {
-            let mut known = None;
-            let initial = read_format(&key, interface, &mut known);
-            *shared.format.lock().unwrap_or_else(|p| p.into_inner()) = initial;
-            shared.generation.store(1, Ordering::Release);
+            let now = read_format(&key, interface, &mut seen.known);
+            publish(&shared, now, &mut seen, log.as_ref(), name);
         }
         let (iface, prefix) = (interface.to_string(), name.to_string());
         let (sh, st) = (shared.clone(), stop.clone());
         let thread = std::thread::Builder::new()
             .name(format!("format-{name}"))
-            .spawn(move || watch(&iface, &sh, &st, log.as_ref(), &prefix))
+            .spawn(move || watch(&iface, &sh, &st, log.as_ref(), &prefix, seen))
             .map_err(|e| format!("cannot start the format watcher: {e}"))?;
         Ok(FormatWatch {
             shared,
@@ -190,8 +189,50 @@ fn stop_within(stop: &OwnedHandle, timeout: Duration) -> bool {
     unsafe { WaitForSingleObject(stop.0, ms) == WAIT_OBJECT_0 }
 }
 
-/// The thread.
-fn watch(interface: &str, shared: &Shared, stop: &OwnedHandle, log: &dyn Log, name: &str) {
+/// What the watcher has read so far.
+#[derive(Default)]
+struct Seen {
+    /// The endpoint found last time ([`read_format`]).
+    known: Option<String>,
+    /// The format last published (`None`: nothing published yet).
+    last: Option<Option<PcmFormat>>,
+}
+
+/// Publish `now` if it differs from the last reading: log it, store it,
+/// bump the generation and signal the wake event.
+fn publish(shared: &Shared, now: Option<PcmFormat>, seen: &mut Seen, log: &dyn Log, name: &str) {
+    if seen.last == Some(now) {
+        return;
+    }
+    if log.enabled(Level::Debug) {
+        let msg = match now {
+            Some(f) => format!(
+                "Windows device format of endpoint {}: {} ({} ch, {}-bit in {})",
+                seen.known.as_deref().unwrap_or("?"),
+                short(f),
+                f.channels,
+                f.valid_bits,
+                f.container_bits
+            ),
+            None => "Windows device format: no endpoint of these buds found (yet)".into(),
+        };
+        log.log(Level::Debug, &format!("[{name}] {msg}"));
+    }
+    *shared.format.lock().unwrap_or_else(|p| p.into_inner()) = now;
+    shared.generation.fetch_add(1, Ordering::AcqRel);
+    let _ = unsafe { SetEvent(shared.wake.handle()) };
+    seen.last = Some(now);
+}
+
+/// The thread, going on from what [`FormatWatch::start`] read.
+fn watch(
+    interface: &str,
+    shared: &Shared,
+    stop: &OwnedHandle,
+    log: &dyn Log,
+    name: &str,
+    mut seen: Seen,
+) {
     let say = |level: Level, msg: &str| {
         if log.enabled(level) {
             log.log(level, &format!("[{name}] {msg}"));
@@ -205,8 +246,6 @@ fn watch(interface: &str, shared: &Shared, stop: &OwnedHandle, log: &dyn Log, na
         return;
     };
     let mut key: Option<Key> = None;
-    let mut known: Option<String> = None;
-    let mut last: Option<Option<PcmFormat>> = None;
     let mut complained = false;
     loop {
         if key.is_none() {
@@ -242,30 +281,8 @@ fn watch(interface: &str, shared: &Shared, stop: &OwnedHandle, log: &dyn Log, na
                 true,
             )
         };
-        let now = read_format(k, interface, &mut known);
-        if last != Some(now) {
-            match now {
-                Some(f) => say(
-                    Level::Debug,
-                    &format!(
-                        "Windows device format of endpoint {}: {} ({} ch, {}-bit in {})",
-                        known.as_deref().unwrap_or("?"),
-                        short(f),
-                        f.channels,
-                        f.valid_bits,
-                        f.container_bits
-                    ),
-                ),
-                None => say(
-                    Level::Debug,
-                    "Windows device format: no endpoint of these buds found (yet)",
-                ),
-            }
-            *shared.format.lock().unwrap_or_else(|p| p.into_inner()) = now;
-            shared.generation.fetch_add(1, Ordering::AcqRel);
-            let _ = unsafe { SetEvent(shared.wake.handle()) };
-            last = Some(now);
-        }
+        let now = read_format(k, interface, &mut seen.known);
+        publish(shared, now, &mut seen, log, name);
         if armed != ERROR_SUCCESS {
             if !complained {
                 say(

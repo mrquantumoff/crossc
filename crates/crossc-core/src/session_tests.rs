@@ -6,6 +6,7 @@ use crate::fake::MemoryLog;
 use crate::fake::driver::{
     FMT_48K_16, FMT_48K_24, FMT_96K_24, FakeClock, FakeDriver, FakeLink, FakeState,
 };
+use crate::pcm::InputKind;
 use crate::resample::stream_frames_out;
 use avdtp::caps::Capability;
 use avdtp::codec::CodecInfo;
@@ -3370,4 +3371,145 @@ fn an_engine_that_keeps_the_old_format_is_reported_once() {
     r.stream(1.0, Running, FMT_96K_24);
     r.run_to(10.0);
     assert!(r.log.find("Windows still renders").is_empty());
+}
+
+/// Step the session until the fake's time has reached `secs`.
+fn step_to(r: &mut Rig, secs: f64) {
+    let t = Duration::from_secs_f64(secs);
+    while r.fake.now() < t && r.s.phase() != Phase::Stopped {
+        r.s.step();
+    }
+}
+
+/// A UHQ link (built while the endpoint was at 96 kHz) with 96 kHz the
+/// Windows choice.
+fn rig_uhq_chosen() -> Rig {
+    let r = rig_formats();
+    r.fake.with(|s| {
+        s.set_windows_format(Some(FMT_96K_24));
+        s.set_stream(Paused, FMT_96K_24);
+    });
+    r
+}
+
+#[test]
+fn a_uhq_link_stays_uhq_while_96k_is_the_windows_choice() {
+    let mut r = rig_uhq_chosen();
+    r.stream(1.0, Running, FMT_96K_24)
+        .stream(1.5, Running, FMT_48K_24)
+        .stream(2.0, Running, FMT_96K_24)
+        .stream(2.5, Paused, FMT_96K_24);
+    step_to(&mut r, 1.8);
+    // The plan is the one streamed: resampled to 96 kHz, 24-bit input.
+    let p = r.s.plan().unwrap();
+    assert_eq!(
+        (p.mode, p.config, p.resample_to, p.input),
+        (SscMode::Uhq, 0x0A, Some(96_000), InputKind::I24),
+        "{}",
+        r.log.text()
+    );
+    assert_eq!(r.s.status().link.map(|l| l.plan), Some(p));
+    step_to(&mut r, 2.2);
+    let p = r.s.plan().unwrap();
+    assert_eq!((p.mode, p.resample_to), (SscMode::Uhq, None));
+    r.run_to(3.0);
+    // One stream throughout: no CLOSE or SET_CONFIGURATION in between, UHQ
+    // packets on one RTP sequence.
+    assert_eq!(r.cmds(), ["SET_CONFIG", "OPEN", "START", "CLOSE"]);
+    let got = seq_and_len(&r.packets());
+    assert!(got.len() > 100, "{}", got.len());
+    assert!(got.iter().all(|x| x.1 == 672));
+    assert_eq!(
+        got.iter().map(|x| x.0).collect::<Vec<_>>(),
+        (0..got.len() as u16).collect::<Vec<_>>()
+    );
+    // (A chunk read ahead in the old format can flip it once more.)
+    assert!(
+        r.logged("endpoint format is now 48000 Hz, 2 ch, 24-bit in 32: same stream, UHQ 96 kHz/24")
+            >= 1,
+        "{}",
+        r.log.text()
+    );
+}
+
+#[test]
+fn choosing_48k_in_windows_takes_a_kept_uhq_link_to_hifi() {
+    // The endpoint at 48 kHz first and the choice later (the registry
+    // lagging), and the other way round.
+    for (endpoint, choice) in [(1.5, 1.7), (1.7, 1.5)] {
+        let mut r = rig_uhq_chosen();
+        r.stream(1.0, Running, FMT_96K_24)
+            .stream(endpoint, Running, FMT_48K_24)
+            .at(choice, |s| s.set_windows_format(Some(FMT_48K_24)))
+            .stream(2.5, Paused, FMT_48K_24);
+        r.run_to(3.0);
+        let ctx = r.log.text();
+        assert_eq!(r.configs(), [0x0A, 0x0C], "{ctx}");
+        assert_eq!(
+            r.cmds(),
+            [
+                "SET_CONFIG",
+                "OPEN",
+                "START",
+                "CLOSE",
+                "SET_CONFIG",
+                "OPEN",
+                "START",
+                "CLOSE"
+            ],
+            "{ctx}"
+        );
+        assert_eq!(
+            r.logged("reconfiguring (UHQ 96 kHz/24 -> HiFi 48 kHz/24)"),
+            1,
+            "{ctx}"
+        );
+        // Reconfigured as soon as both had changed.
+        let t = r.log.find("reconfiguring")[0].0;
+        assert_eq!(t, (endpoint.max(choice) * 1000.0) as u64, "{ctx}");
+    }
+}
+
+#[test]
+fn a_kept_uhq_link_still_refuses_a_format_outside_the_contract() {
+    let mut r = rig_uhq_chosen();
+    let bad = PcmFormat {
+        sample_rate: 48_000,
+        channels: 2,
+        container_bits: 24,
+        valid_bits: 24,
+    };
+    // A chunk in it arrives (the fake renders only valid formats).
+    r.stream(1.0, Running, FMT_96K_24).at(1.5, move |s| {
+        let ok = s.state.format;
+        s.state.format = bad;
+        s.push_pcm(s.state.frames_rendered, 480);
+        s.state.format = ok;
+    });
+    r.run_to(3.0);
+    assert!(
+        r.logged("endpoint format changed: unsupported endpoint format") >= 1,
+        "{}",
+        r.log.text()
+    );
+    assert!(r.packets().iter().all(|x| x.len() == 672));
+}
+
+#[test]
+fn an_engine_at_48k_under_a_kept_uhq_link_is_not_called_a_known_issue() {
+    let mut r = rig_uhq_chosen();
+    r.stream(1.0, Running, FMT_48K_24)
+        .stream(8.0, Paused, FMT_48K_24);
+    r.run_to(9.0);
+    let ctx = r.log.text();
+    assert_eq!(r.configs(), [0x0A], "{ctx}");
+    let said = r.log.find("Windows still renders at");
+    assert_eq!(said.len(), 1, "{ctx}");
+    assert!(
+        said[0].1.ends_with(
+            "48000 Hz/24 although the driver default is now 96000 Hz/24: resampled to UHQ 96 kHz/24 for the buds (see the README)"
+        ),
+        "{said:?}"
+    );
+    assert!(r.log.find("known issue").is_empty(), "{ctx}");
 }
