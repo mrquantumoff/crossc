@@ -1,6 +1,6 @@
 [package]
 name = "crossc-tray"
-version = "0.4.1"
+version = "0.5.0"
 edition = "2024"
 description = "Notification-area icon and flyout that show what crossc is streaming to the Galaxy Buds (Windows: from crossc-service; Linux: from the PipeWire graph)"
 publish = false

@@ -1,6 +1,6 @@
 [package]
 name = "crossc-cli"
-version = "0.4.1"
+version = "0.5.0"
 edition = "2024"
 description = "User-mode probe/experiment tool for the crossc-bth L2CAP pipe driver"
 publish = false
