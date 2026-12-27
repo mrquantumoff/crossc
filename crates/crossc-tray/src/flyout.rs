@@ -1,5 +1,7 @@
-//! The details window: a borderless GPUI popup next to the notification
-//! area, one card per pair of buds, updated with every snapshot.
+//! The details window: one card per pair of buds, updated with every state.
+//! A borderless GPUI popup next to the notification area on Windows; on
+//! Linux an ordinary small window, which the compositor places (a Wayland
+//! client cannot say where its window goes).
 //!
 //! It is a process of its own (`crossc-tray --flyout`), started by the
 //! icon's process on a click and ended when the window loses the focus or
@@ -7,36 +9,27 @@
 //! message loop when its last window closes, and while it runs it keeps a
 //! thread that wakes at the display's refresh rate, and a GPU device. As a
 //! process of its own the flyout costs that only while it is open, and
-//! the icon stays plain Win32.
+//! the icon's process stays small.
 //!
 //! This file only draws: what is shown comes from `view`.
 
-use std::sync::atomic::{AtomicIsize, Ordering};
-use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use gpui::{
     App, AppContext, Application, Bounds, Context, Div, FocusHandle, FontWeight, IntoElement,
     KeyDownEvent, Render, SharedString, Subscription, Task, TitlebarOptions, Window, WindowBounds,
-    WindowKind, WindowOptions, div, point, prelude::*, px, rgb, size,
-};
-use windows::Win32::Foundation::{HWND, POINT, RECT};
-use windows::Win32::Graphics::Dwm::{
-    DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND, DwmSetWindowAttribute,
-};
-use windows::Win32::Graphics::Gdi::{
-    GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY, MONITORINFO,
-    MonitorFromPoint, MonitorFromRect,
-};
-use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
-use windows::Win32::UI::WindowsAndMessaging::{
-    GWL_STYLE, GetWindowRect, HWND_TOPMOST, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
-    SWP_NOSIZE, SWP_NOZORDER, SetWindowLongPtrW, SetWindowPos, WS_POPUP, WS_VISIBLE,
+    WindowKind, WindowOptions, div, prelude::*, px, rgb, size,
 };
 
 use crate::args::Args;
-use crate::view::{self, Card, Feed, Rect, Row, Section, Stat, Tone};
+use crate::view::{self, Card, Feed, Platform, Row, Section, Stat, Tone};
 use crate::{demo, source};
+
+#[cfg(windows)]
+#[path = "flyout_win.rs"]
+mod win;
+
+const P: Platform = Platform::HOST;
 
 mod color {
     // The installer's palette.
@@ -53,10 +46,15 @@ mod color {
     pub const BADGE: u32 = 0x2d3440;
 }
 
-/// Distance between the flyout and the edges of the work area, logical px.
-const MARGIN: f32 = 12.;
 /// The demo's states change at most this often.
 const DEMO_TICK: Duration = Duration::from_millis(500);
+
+/// The system's interface font.
+const FONT: &str = if cfg!(windows) {
+    "Segoe UI"
+} else {
+    ".SystemUIFont"
+};
 
 fn tone_color(tone: Tone) -> u32 {
     match tone {
@@ -65,165 +63,6 @@ fn tone_color(tone: Tone) -> u32 {
         Tone::Good => color::GOOD,
         Tone::Warn => color::WARN,
         Tone::Bad => color::BAD,
-    }
-}
-
-// ---------------------------------------------------------------------------
-// placement (Win32, physical pixels)
-// ---------------------------------------------------------------------------
-
-/// Where the window goes and how large it is, for a wanted logical size.
-struct Placement {
-    /// Physical pixels.
-    rect: Rect,
-    /// Physical pixels per logical pixel on that monitor.
-    scale: f32,
-}
-
-fn rect_of(r: RECT) -> Rect {
-    Rect {
-        left: r.left,
-        top: r.top,
-        right: r.right,
-        bottom: r.bottom,
-    }
-}
-
-/// Next to `anchor` (the notification icon), or in the bottom right
-/// corner of the primary monitor's work area when there is none.
-fn placement(anchor: Option<Rect>, logical: (u32, u32)) -> Option<Placement> {
-    // SAFETY: plain queries; the structures are sized as the API wants.
-    unsafe {
-        let monitor = match anchor {
-            Some(a) => MonitorFromRect(
-                &RECT {
-                    left: a.left,
-                    top: a.top,
-                    right: a.right,
-                    bottom: a.bottom,
-                },
-                MONITOR_DEFAULTTONEAREST,
-            ),
-            None => MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY),
-        };
-        let mut info = MONITORINFO {
-            cbSize: size_of::<MONITORINFO>() as u32,
-            ..Default::default()
-        };
-        if !GetMonitorInfoW(monitor, &mut info).as_bool() {
-            return None;
-        }
-        let work = rect_of(info.rcWork);
-        let (mut dpi_x, mut dpi_y) = (96u32, 96u32);
-        let _ = GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y);
-        let scale = dpi_x.max(48) as f32 / 96.;
-        // No icon known: as if it sat just below the corner.
-        let anchor = anchor.unwrap_or(Rect {
-            left: work.right - 1,
-            top: work.bottom,
-            right: work.right,
-            bottom: work.bottom + 1,
-        });
-        let px_size = (
-            (logical.0 as f32 * scale).round() as i32,
-            (logical.1 as f32 * scale).round() as i32,
-        );
-        Some(Placement {
-            rect: view::place(anchor, work, px_size, (MARGIN * scale).round() as i32),
-            scale,
-        })
-    }
-}
-
-/// Move and size the window to `rect`. A move onto a monitor of another
-/// DPI makes Windows (and GPUI) resize it once more; so check and repeat.
-fn apply(hwnd: HWND, rect: Rect) {
-    for _ in 0..3 {
-        // SAFETY: plain calls on our window.
-        unsafe {
-            let _ = SetWindowPos(
-                hwnd,
-                Some(HWND_TOPMOST),
-                rect.left,
-                rect.top,
-                rect.width(),
-                rect.height(),
-                SWP_NOACTIVATE,
-            );
-            let mut now = RECT::default();
-            if GetWindowRect(hwnd, &mut now).is_ok() && rect_of(now) == rect {
-                return;
-            }
-        }
-    }
-}
-
-fn hwnd_of(window: &Window) -> Option<HWND> {
-    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-    match HasWindowHandle::window_handle(window).ok()?.as_raw() {
-        RawWindowHandle::Win32(h) => Some(HWND(h.hwnd.get() as *mut core::ffi::c_void)),
-        _ => None,
-    }
-}
-
-/// Keeps the window as large as its content wants, and in its place.
-///
-/// Used from the thread the states come from, never from the window's own:
-/// GPUI handles the resulting WM_SIZE by updating the app, which it cannot
-/// do while the app is already being updated (as it is whenever the view
-/// runs), and then the window is resized but its content is not. From
-/// another thread the message is delivered when the window's thread is
-/// back in its message loop.
-struct Placer {
-    /// The window, once it exists (0: not yet).
-    hwnd: AtomicIsize,
-    anchor: Option<Rect>,
-    sizes: Mutex<Sizes>,
-}
-
-/// Logical sizes of the window.
-struct Sizes {
-    wanted: (u32, u32),
-    /// The one the window was last given.
-    applied: Option<(u32, u32)>,
-}
-
-impl Placer {
-    fn new(anchor: Option<Rect>, initial: (u32, u32)) -> Placer {
-        Placer {
-            hwnd: AtomicIsize::new(0),
-            anchor,
-            sizes: Mutex::new(Sizes {
-                wanted: initial,
-                applied: None,
-            }),
-        }
-    }
-
-    /// The content wants `size` from now on.
-    fn want(&self, size: (u32, u32)) {
-        if let Ok(mut s) = self.sizes.lock() {
-            s.wanted = size;
-        }
-        self.fit();
-    }
-
-    /// Give the window the wanted size, if it does not have it.
-    fn fit(&self) {
-        let hwnd = self.hwnd.load(Ordering::SeqCst);
-        if hwnd == 0 {
-            return;
-        }
-        let Ok(mut s) = self.sizes.lock() else {
-            return;
-        };
-        if s.applied == Some(s.wanted) {
-            return;
-        }
-        if let Some(p) = placement(self.anchor, s.wanted) {
-            apply(HWND(hwnd as *mut core::ffi::c_void), p.rect);
-        }
-        s.applied = Some(s.wanted);
     }
 }
 
@@ -478,7 +317,7 @@ impl Flyout {
 
 impl Render for Flyout {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let cards = view::cards(&self.feed);
+        let cards = view::cards(P, &self.feed);
         let columns = (cards.len() as u32).clamp(1, view::MAX_COLUMNS) as usize;
         let mut body = div()
             .id("body")
@@ -488,7 +327,7 @@ impl Render for Flyout {
             .min_h_0()
             .overflow_y_scroll()
             .gap(px(view::GAP as f32));
-        if let Some((tone, title, text)) = view::headline(&self.feed) {
+        if let Some((tone, title, text)) = view::headline(P, &self.feed) {
             body = body.child(Self::render_headline(tone, title, &text));
         }
         for row in cards.chunks(columns) {
@@ -517,7 +356,7 @@ impl Render for Flyout {
             .p(px(view::PADDING as f32))
             .bg(rgb(color::BG))
             .text_color(rgb(color::TEXT))
-            .font_family("Segoe UI")
+            .font_family(FONT)
             .child(body)
             .child(
                 div()
@@ -528,7 +367,7 @@ impl Render for Flyout {
                     .overflow_hidden()
                     .text_xs()
                     .text_color(rgb(color::MUTED))
-                    .child(view::footer(&self.feed)),
+                    .child(view::footer(P, &self.feed)),
             )
     }
 }
@@ -542,9 +381,105 @@ fn unix_ms() -> u64 {
 fn demo_feed(args: &Args, epoch: u64) -> Feed {
     let elapsed = unix_ms().saturating_sub(epoch);
     match &args.demo_state {
-        Some(name) => demo::state(name, elapsed).unwrap_or_else(|| demo::feed_at(elapsed)),
-        None => demo::feed_at(elapsed),
+        Some(name) => demo::state(P, name, elapsed).unwrap_or_else(|| demo::feed_at(P, elapsed)),
+        None => demo::feed_at(P, elapsed),
     }
+}
+
+/// The window's size for a state, as GPUI takes it.
+fn wanted(feed: &Feed) -> gpui::Size<gpui::Pixels> {
+    let (w, h) = view::flyout_size(P, feed);
+    size(px(w as f32), px(h as f32))
+}
+
+/// What the window is opened with for the first state.
+#[cfg(windows)]
+fn window_options(args: &Args, initial: &Feed, cx: &App) -> WindowOptions {
+    use gpui::point;
+    // GPUI takes logical pixels; on the monitor the window is meant for
+    // these are the physical ones over its scale.
+    let bounds = match win::placement(args.anchor, view::flyout_size(P, initial)) {
+        Some(p) => Bounds::new(
+            point(
+                px(p.rect.left as f32 / p.scale),
+                px(p.rect.top as f32 / p.scale),
+            ),
+            size(
+                px(p.rect.width() as f32 / p.scale),
+                px(p.rect.height() as f32 / p.scale),
+            ),
+        ),
+        None => Bounds::centered(None, wanted(initial), cx),
+    };
+    WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(bounds)),
+        // A system title bar, as far as GPUI is concerned: with a hidden
+        // one it keeps a resize frame's width of the window out of the
+        // client area. The caption itself is taken off in `win::adopt`.
+        titlebar: Some(TitlebarOptions {
+            title: Some("crossc".into()),
+            appears_transparent: false,
+            traffic_light_position: None,
+        }),
+        focus: true,
+        show: true,
+        // A popup: no taskbar button, not resizable.
+        kind: WindowKind::PopUp,
+        is_movable: false,
+        is_resizable: false,
+        is_minimizable: false,
+        ..Default::default()
+    }
+}
+
+/// What the window is opened with for the first state.
+#[cfg(not(windows))]
+fn window_options(_args: &Args, initial: &Feed, cx: &App) -> WindowOptions {
+    WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
+            None,
+            wanted(initial),
+            cx,
+        ))),
+        // The compositor's own title bar where it draws one: its close
+        // button works whatever happens to the focus, which a new window
+        // is not always given.
+        titlebar: Some(TitlebarOptions {
+            title: Some("crossc".into()),
+            appears_transparent: false,
+            traffic_light_position: None,
+        }),
+        window_decorations: Some(gpui::WindowDecorations::Server),
+        focus: true,
+        show: true,
+        // Not a popup: on X11 GPUI makes that a notification window, which
+        // never gets the keyboard.
+        kind: WindowKind::Normal,
+        is_resizable: false,
+        is_minimizable: false,
+        // What window rules match on (to float it on a tiling compositor).
+        app_id: Some("crossc-tray".into()),
+        ..Default::default()
+    }
+}
+
+/// The icon's process holds the other end of this one's stdin and closes
+/// it to close the flyout; it also closes when that process dies. Ending
+/// here, rather than being killed, takes the source's `pw-dump` along.
+/// Started by hand (a terminal, or no stdin at all) there is no such pipe.
+#[cfg(not(windows))]
+fn quit_when_stdin_closes(client: Option<std::sync::Arc<source::Client>>) {
+    use std::os::unix::fs::FileTypeExt;
+    if !std::fs::metadata("/dev/stdin").is_ok_and(|m| m.file_type().is_fifo()) {
+        return;
+    }
+    std::thread::spawn(move || {
+        let _ = std::io::copy(&mut std::io::stdin(), &mut std::io::sink());
+        if let Some(client) = &client {
+            client.stop();
+        }
+        std::process::exit(0);
+    });
 }
 
 /// Run the flyout until it closes. Returns the process's exit code.
@@ -557,15 +492,22 @@ pub fn run(args: Args) -> i32 {
         Feed::Connecting
     };
 
-    let placer = Arc::new(Placer::new(args.anchor, view::flyout_size(&initial)));
+    #[cfg(windows)]
+    let placer = std::sync::Arc::new(win::Placer::new(
+        args.anchor,
+        view::flyout_size(P, &initial),
+    ));
 
-    // Where the states come from. Either way a thread that sizes the
-    // window for the state and sends it into the channel; the window's
-    // task sleeps until something arrives.
+    // Where the states come from. Either way a thread that sends the state
+    // into the channel; the window's task sleeps until something arrives.
     let deliver = {
+        // On Windows the window is sized here, from this thread (see
+        // `win::Placer` for why not from its own).
+        #[cfg(windows)]
         let placer = placer.clone();
         move |feed: Feed| {
-            placer.want(view::flyout_size(&feed));
+            #[cfg(windows)]
+            placer.want(view::flyout_size(P, &feed));
             tx.send_blocking(feed).is_ok()
         }
     };
@@ -581,119 +523,62 @@ pub fn run(args: Args) -> i32 {
         });
         None
     } else {
-        source::connect(args.pipe.clone(), move |feed| {
+        #[cfg(windows)]
+        let client = source::connect(args.pipe.clone(), move |feed| {
             deliver(feed);
-        })
+        });
+        #[cfg(not(windows))]
+        let client = Some(std::sync::Arc::new(source::connect(move |feed| {
+            deliver(feed);
+        })));
+        client
     };
+    #[cfg(not(windows))]
+    quit_when_stdin_closes(_client.clone());
 
     Application::new().run(move |cx: &mut App| {
-        let wanted = view::flyout_size(&initial);
-        let place = placement(args.anchor, wanted);
-        // GPUI takes logical pixels; on the monitor the window is meant
-        // for these are the physical ones over its scale.
-        let bounds = match &place {
-            Some(p) => Bounds::new(
-                point(
-                    px(p.rect.left as f32 / p.scale),
-                    px(p.rect.top as f32 / p.scale),
-                ),
-                size(
-                    px(p.rect.width() as f32 / p.scale),
-                    px(p.rect.height() as f32 / p.scale),
-                ),
-            ),
-            None => Bounds::centered(None, size(px(wanted.0 as f32), px(wanted.1 as f32)), cx),
-        };
         let pinned = args.pin;
-        let opened = cx.open_window(
-            WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(bounds)),
-                // A system title bar, as far as GPUI is concerned: with a
-                // hidden one it keeps a resize frame's width of the window
-                // out of the client area. The caption itself is taken off
-                // below.
-                titlebar: Some(TitlebarOptions {
-                    title: Some("crossc".into()),
-                    appears_transparent: false,
-                    traffic_light_position: None,
-                }),
-                focus: true,
-                show: true,
-                // A popup: no taskbar button, not resizable.
-                kind: WindowKind::PopUp,
-                is_movable: false,
-                is_resizable: false,
-                is_minimizable: false,
-                ..Default::default()
-            },
-            |window, cx| {
-                let hwnd = hwnd_of(window);
-                if let Some(hwnd) = hwnd {
-                    let round = DWMWCP_ROUND;
-                    // SAFETY: style and a 4-byte attribute of our window.
-                    unsafe {
-                        // No caption, no frame: the client area is the window.
-                        SetWindowLongPtrW(hwnd, GWL_STYLE, (WS_POPUP | WS_VISIBLE).0 as isize);
-                        let _ = SetWindowPos(
-                            hwnd,
-                            None,
-                            0,
-                            0,
-                            0,
-                            0,
-                            SWP_FRAMECHANGED
-                                | SWP_NOMOVE
-                                | SWP_NOSIZE
-                                | SWP_NOZORDER
-                                | SWP_NOACTIVATE,
-                        );
-                        let _ = DwmSetWindowAttribute(
-                            hwnd,
-                            DWMWA_WINDOW_CORNER_PREFERENCE,
-                            (&raw const round).cast(),
-                            size_of_val(&round) as u32,
-                        );
-                    }
-                    // From here on the window is kept in place and in size
-                    // by the placer; the first time right away, in case the
-                    // window did not come up exactly where it was asked to
-                    // (another monitor, another scale).
-                    placer.hwnd.store(hwnd.0 as isize, Ordering::SeqCst);
-                    let placer = placer.clone();
-                    std::thread::spawn(move || placer.fit());
-                }
-                cx.new(|cx| {
-                    let focus = cx.focus_handle();
-                    window.focus(&focus);
-                    let activation =
-                        cx.observe_window_activation(window, |this: &mut Flyout, window, cx| {
-                            if window.is_window_active() {
-                                this.was_active = true;
-                            } else if this.was_active && !this.pinned {
-                                cx.quit();
-                            }
-                        });
-                    let feed_task = cx.spawn(async move |this, cx| {
-                        while let Ok(feed) = rx.recv().await {
-                            if this
-                                .update(cx, |this: &mut Flyout, cx| this.set_feed(feed, cx))
-                                .is_err()
-                            {
-                                break;
-                            }
+        let opened = cx.open_window(window_options(&args, &initial, cx), |window, cx| {
+            #[cfg(windows)]
+            win::adopt(window, &placer);
+            cx.new(|cx| {
+                let focus = cx.focus_handle();
+                window.focus(&focus);
+                let activation =
+                    cx.observe_window_activation(window, |this: &mut Flyout, window, cx| {
+                        if window.is_window_active() {
+                            this.was_active = true;
+                        } else if this.was_active && !this.pinned {
+                            cx.quit();
                         }
                     });
-                    Flyout {
-                        feed: initial,
-                        pinned,
-                        was_active: false,
-                        focus,
-                        _feed_task: feed_task,
-                        _activation: activation,
+                let feed_task = cx.spawn_in(window, async move |this, cx| {
+                    while let Ok(feed) = rx.recv().await {
+                        let updated = this.update_in(cx, |this: &mut Flyout, window, cx| {
+                            // Elsewhere the window is asked to fit its
+                            // content from here, its own thread.
+                            if cfg!(not(windows))
+                                && view::flyout_size(P, &feed) != view::flyout_size(P, &this.feed)
+                            {
+                                window.resize(wanted(&feed));
+                            }
+                            this.set_feed(feed, cx);
+                        });
+                        if updated.is_err() {
+                            break;
+                        }
                     }
-                })
-            },
-        );
+                });
+                Flyout {
+                    feed: initial,
+                    pinned,
+                    was_active: false,
+                    focus,
+                    _feed_task: feed_task,
+                    _activation: activation,
+                }
+            })
+        });
         match opened {
             Ok(handle) => {
                 let _ = handle.update(cx, |_, window, _| window.activate_window());

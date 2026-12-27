@@ -11,7 +11,9 @@
 //!     --demo-epoch MS               the demo started at this Unix time (ms): the icon's
 //!                                   process passes it so both show the same step
 //! crossc-tray --dump-icons FILE     write every icon state to a .bmp, to look at them
-//! --pipe NAME                       another pipe than \\.\pipe\crossc-status (tests)
+//! crossc-tray --autostart on|off    start the tray icon at login, or no longer (what the
+//!                                   menu's check mark does; for install scripts)
+//! --pipe NAME                       another pipe than \\.\pipe\crossc-status (tests; Windows)
 //! ```
 
 use crate::view::Rect;
@@ -23,6 +25,8 @@ pub enum Role {
     Flyout,
     PrintOnce,
     DumpIcons(String),
+    /// Turn the start at login on or off, and exit.
+    Autostart(bool),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -73,6 +77,11 @@ pub fn parse(args: &[String]) -> Args {
                     out.role = Role::DumpIcons(path.clone());
                 }
             }
+            "--autostart" => match it.next().map(String::as_str) {
+                Some("on") => out.role = Role::Autostart(true),
+                Some("off") => out.role = Role::Autostart(false),
+                _ => {}
+            },
             "--demo" => out.demo = true,
             "--demo-state" => {
                 out.demo = true;
@@ -132,6 +141,9 @@ mod tests {
             Role::DumpIcons("x.bmp".into())
         );
         assert_eq!(args("--dump-icons").role, Role::Tray);
+        assert_eq!(args("--autostart on").role, Role::Autostart(true));
+        assert_eq!(args("--autostart off").role, Role::Autostart(false));
+        assert_eq!(args("--autostart maybe").role, Role::Tray);
         let a = args("--flyout --anchor 1800,1040,1824,1080 --pin --demo-state uhq");
         assert_eq!(a.role, Role::Flyout);
         assert!(a.pin && a.demo);

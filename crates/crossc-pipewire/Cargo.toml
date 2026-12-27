@@ -1,0 +1,10 @@
+[package]
+name = "crossc-pipewire"
+version = "0.4.0"
+edition = "2024"
+description = "Linux: Galaxy Buds in the PipeWire graph (read with pw-dump) and their SSC HiFi/UHQ profiles (set with wpctl), for crossc-cli and crossc-tray"
+publish = false
+
+# All of it is Linux code; elsewhere the crate is empty.
+[target.'cfg(target_os = "linux")'.dependencies]
+serde_json = "1"

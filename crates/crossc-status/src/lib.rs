@@ -15,6 +15,10 @@
 //!   service's [`pipe::Server`] only ever writes; [`pipe::Client`] connects,
 //!   reads and reconnects.
 //!
+//! On Linux there is no service: crossc-tray fills the same [`Snapshot`]
+//! from the PipeWire graph, with what the graph does not know left at its
+//! default.
+//!
 //! Nothing here depends on crossc-core: the service converts its own state
 //! into the types of [`model`] (INTEGRATION.md in this crate says how).
 

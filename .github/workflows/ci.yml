@@ -50,9 +50,12 @@ jobs:
         run: cargo test --workspace --locked
 
   linux:
-    name: linux plugin + cli update
+    name: linux plugin, cli, tray
     runs-on: ubuntu-22.04
-    timeout-minutes: 30
+    timeout-minutes: 45
+    env:
+      # As in the Windows job: the tray brings the gpui build here too.
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -64,9 +67,11 @@ jobs:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
           components: rustfmt, clippy
 
-      - name: PipeWire headers (the version linux/pipewire vendors)
+      # libxkbcommon and libxcb: what gpui (the tray's details window) links against.
+      - name: PipeWire headers (the version linux/pipewire vendors), gpui's libraries
         run: |
-          sudo apt-get update -q && sudo apt-get install -yq --no-install-recommends clang libclang-dev
+          sudo apt-get update -q && sudo apt-get install -yq --no-install-recommends clang libclang-dev \
+            libxkbcommon-dev libxkbcommon-x11-dev libxcb1-dev
           ver="$(ls linux/pipewire | grep -E '^[0-9]')"
           git clone -q --depth 1 --branch "$ver" https://gitlab.freedesktop.org/pipewire/pipewire.git "$RUNNER_TEMP/pipewire"
           echo "SSC_SPA_INCLUDE=$RUNNER_TEMP/pipewire/spa/include" >> "$GITHUB_ENV"
@@ -88,6 +93,11 @@ jobs:
 
       - name: crossc-cli update tests
         run: cargo test --locked -p crossc-cli update
+
+      - name: crossc-pipewire and crossc-tray clippy, test
+        run: |
+          cargo clippy --locked -p crossc-pipewire -p crossc-tray --all-targets -- -D warnings
+          cargo test --locked -p crossc-pipewire -p crossc-tray
 
       - name: install.sh syntax
         run: bash -n linux/install.sh

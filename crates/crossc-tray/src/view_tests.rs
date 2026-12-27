@@ -2,8 +2,12 @@ use super::*;
 use crate::demo;
 use crossc_status::{Counters, DriverInfo, ServiceInfo};
 
+/// The existing texts are the Windows ones; the Linux table has its own
+/// tests at the end.
+const WIN: Platform = Platform::Windows;
+
 fn live(name: &str) -> Feed {
-    demo::state(name, 0).unwrap()
+    demo::state(WIN, name, 0).unwrap()
 }
 
 fn device(name: &str) -> DeviceStatus {
@@ -98,43 +102,46 @@ fn with_two_devices_the_one_that_plays_gives_the_icon() {
 #[test]
 fn tooltips() {
     assert_eq!(
-        tooltip(&live("uhq")),
+        tooltip(WIN, &live("uhq")),
         "Buds4 Pro — UHQ 96 kHz/24 · 584 kbps · MTU 1005"
     );
     assert_eq!(
-        tooltip(&live("hifi")),
+        tooltip(WIN, &live("hifi")),
         "Buds4 Pro — HiFi 48 kHz/24 · 192 kbps · MTU 1005"
     );
     assert_eq!(
-        tooltip(&live("adaptive")),
+        tooltip(WIN, &live("adaptive")),
         "Buds4 Pro — UHQ 96 kHz/24 · 291 kbps · MTU 1005"
     );
     // Buds that are not connected are not listed.
-    assert_eq!(tooltip(&live("waiting")), "crossc — buds not connected");
-    assert!(cards(&live("waiting")).is_empty());
-    assert_eq!(glyph(&live("waiting")), Glyph::Waiting);
-    assert_eq!(tooltip(&live("reconnect")), "Buds4 Pro — reconnecting");
     assert_eq!(
-        tooltip(&live("two")),
+        tooltip(WIN, &live("waiting")),
+        "crossc — buds not connected"
+    );
+    assert!(cards(WIN, &live("waiting")).is_empty());
+    assert_eq!(glyph(&live("waiting")), Glyph::Waiting);
+    assert_eq!(tooltip(WIN, &live("reconnect")), "Buds4 Pro — reconnecting");
+    assert_eq!(
+        tooltip(WIN, &live("two")),
         "Buds4 Pro — UHQ 96 kHz/24 · 584 kbps · MTU 1005\n\
          Buds3 Pro — HiFi 48 kHz/24 · 192 kbps · MTU 1005, idle"
     );
     // Two pairs of buds fit what the shell takes, uncut.
-    assert!(tooltip(&live("two")).encode_utf16().count() < TOOLTIP_MAX);
+    assert!(tooltip(WIN, &live("two")).encode_utf16().count() < TOOLTIP_MAX);
     assert_eq!(
-        tooltip(&Feed::Down(Outage::Untrusted)),
+        tooltip(WIN, &Feed::Down(Outage::Untrusted)),
         "crossc — status not trusted"
     );
-    assert_eq!(tooltip(&live("nobuds")), "crossc — no buds");
+    assert_eq!(tooltip(WIN, &live("nobuds")), "crossc — no buds");
     assert_eq!(
-        tooltip(&Feed::Down(Outage::NotRunning)),
+        tooltip(WIN, &Feed::Down(Outage::NotRunning)),
         "crossc — service not running"
     );
     assert_eq!(
-        tooltip(&Feed::Down(Outage::Version { theirs: 2 })),
+        tooltip(WIN, &Feed::Down(Outage::Version { theirs: 2 })),
         "crossc — version mismatch"
     );
-    assert_eq!(tooltip(&Feed::Connecting), "crossc — connecting");
+    assert_eq!(tooltip(WIN, &Feed::Connecting), "crossc — connecting");
     // 44.1 kHz plain SSC, a device without a name.
     let mut d = device("hifi");
     d.name.clear();
@@ -144,7 +151,7 @@ fn tooltips() {
     l.stream_bits = 16;
     l.bitrate_kbps = 229;
     assert_eq!(
-        device_line(&d),
+        device_line(WIN, &d),
         "AABBCCDDEEFF — SSC 44.1 kHz/16 · 229 kbps · MTU 1005"
     );
 }
@@ -161,7 +168,7 @@ fn a_tooltip_never_exceeds_what_the_shell_takes() {
             ..d.clone()
         })
         .collect();
-    let t = tooltip(&Feed::Live(s));
+    let t = tooltip(WIN, &Feed::Live(s));
     assert_eq!(t.encode_utf16().count(), TOOLTIP_MAX);
     assert!(t.ends_with('…'));
     assert!(t.starts_with("Somebody's very own Galaxy Buds4 Pro number 0 🎧 — UHQ"));
@@ -183,7 +190,7 @@ fn a_tooltip_never_exceeds_what_the_shell_takes() {
 fn the_name_is_shortened_only_for_the_tooltip() {
     let mut d = device("uhq");
     assert_eq!(short_name(&d), "Buds4 Pro");
-    assert_eq!(card(&d, 0).title, "Galaxy Buds4 Pro");
+    assert_eq!(card(WIN, &d, 0).title, "Galaxy Buds4 Pro");
     d.name = "Galaxy ".into();
     assert_eq!(short_name(&d), "Galaxy");
     d.name = "Sam's Buds".into();
@@ -207,7 +214,7 @@ fn stat_values(c: &Card) -> Vec<(&'static str, &str, Tone)> {
 
 #[test]
 fn the_card_of_a_uhq_stream() {
-    let c = card(&device("uhq"), 0);
+    let c = card(WIN, &device("uhq"), 0);
     assert_eq!(c.title, "Galaxy Buds4 Pro");
     assert_eq!((c.badge.as_str(), c.badge_tone), ("Streaming", Tone::Good));
     assert_eq!(c.summary, "UHQ (Ultra High Quality) · 24-bit");
@@ -271,7 +278,7 @@ fn the_card_of_a_uhq_stream() {
 #[test]
 fn the_numbers_at_the_top() {
     let stats = |d: &DeviceStatus| {
-        card(d, 0)
+        card(WIN, d, 0)
             .stats
             .iter()
             .map(|s| (s.value.clone(), s.tone))
@@ -308,15 +315,15 @@ fn the_numbers_at_the_top() {
     assert_eq!(stats(&d)[2], n("192 kbps"));
     assert_eq!(stats(&d)[3], ("unknown".to_string(), Tone::Muted));
     assert_eq!(
-        device_line(&d),
+        device_line(WIN, &d),
         "Buds4 Pro — unknown mode 44.1 kHz/24 · 192 kbps"
     );
     // No stream, no numbers.
-    assert!(card(&device("waiting"), 0).stats.is_empty());
-    assert!(card(&device("reconnect"), 0).stats.is_empty());
+    assert!(card(WIN, &device("waiting"), 0).stats.is_empty());
+    assert!(card(WIN, &device("reconnect"), 0).stats.is_empty());
     // Every value fits its tile (a quarter of the card).
     for name in ["hifi", "uhq", "adaptive", "two"] {
-        for c in cards(&live(name)) {
+        for c in cards(WIN, &live(name)) {
             assert_eq!(c.stats.len(), 4);
             assert!(c.stats.iter().all(|s| s.value.chars().count() <= 8));
         }
@@ -325,7 +332,7 @@ fn the_numbers_at_the_top() {
 
 #[test]
 fn the_bitrate_row_says_where_the_ladder_stands() {
-    let c = card(&device("adaptive"), 0);
+    let c = card(WIN, &device("adaptive"), 0);
     let rate = value(&c, "Bitrate");
     assert_eq!(rate.value, "291 kbps");
     assert_eq!(rate.tone, Tone::Warn);
@@ -339,7 +346,7 @@ fn the_bitrate_row_says_where_the_ladder_stands() {
     let l = d.link.as_mut().unwrap();
     l.adaptive = false;
     assert_eq!(
-        value(&card(&d, 0), "Bitrate").detail.as_deref(),
+        value(&card(WIN, &d, 0), "Bitrate").detail.as_deref(),
         Some("fixed")
     );
     // Adaptive with a single rate, or without a ladder at all.
@@ -347,14 +354,14 @@ fn the_bitrate_row_says_where_the_ladder_stands() {
     l.adaptive = true;
     l.ladder_kbps = vec![584];
     assert_eq!(
-        value(&card(&d, 0), "Bitrate").detail.as_deref(),
+        value(&card(WIN, &d, 0), "Bitrate").detail.as_deref(),
         Some("adaptive · at the top")
     );
     let l = d.link.as_mut().unwrap();
     l.ladder_kbps.clear();
     l.top_kbps = 0;
     assert_eq!(
-        value(&card(&d, 0), "Bitrate").detail.as_deref(),
+        value(&card(WIN, &d, 0), "Bitrate").detail.as_deref(),
         Some("adaptive · at the top")
     );
     // Below the top with a rung that makes no sense: no step is claimed.
@@ -363,7 +370,7 @@ fn the_bitrate_row_says_where_the_ladder_stands() {
     l.bitrate_kbps = 152;
     l.rung = u32::MAX;
     assert_eq!(
-        value(&card(&d, 0), "Bitrate").detail.as_deref(),
+        value(&card(WIN, &d, 0), "Bitrate").detail.as_deref(),
         Some("stepped down · top 584")
     );
 }
@@ -371,7 +378,7 @@ fn the_bitrate_row_says_where_the_ladder_stands() {
 #[test]
 fn what_is_sent_names_the_conversion() {
     let mut d = device("hifi");
-    let sent = |d: &DeviceStatus| value(&card(d, 0), "Sent to the buds").detail.clone();
+    let sent = |d: &DeviceStatus| value(&card(WIN, d, 0), "Sent to the buds").detail.clone();
     assert_eq!(sent(&d), None);
     d.endpoint = Some(PcmFormat {
         sample_rate: 96_000,
@@ -397,7 +404,7 @@ fn what_is_sent_names_the_conversion() {
     d.endpoint = None;
     assert_eq!(sent(&d), None);
     assert_eq!(
-        value(&card(&d, 0), "Windows format").value,
+        value(&card(WIN, &d, 0), "Windows format").value,
         "nothing played yet"
     );
 }
@@ -435,7 +442,7 @@ fn volume_rows() {
 
 #[test]
 fn a_device_without_a_link_shows_why() {
-    let c = card(&device("reconnect"), 1_800_007_261);
+    let c = card(WIN, &device("reconnect"), 1_800_007_261);
     assert_eq!(
         (c.badge.as_str(), c.badge_tone),
         ("Reconnecting", Tone::Warn)
@@ -460,7 +467,7 @@ fn a_device_without_a_link_shows_why() {
     let mut d = device("reconnect");
     d.last_event.as_mut().unwrap().text = "the buds refused the configuration".into();
     assert_eq!(
-        card(&d, 1_800_007_261).note,
+        card(WIN, &d, 1_800_007_261).note,
         Some((
             Tone::Warn,
             "just now: the buds refused the configuration".to_string()
@@ -470,17 +477,17 @@ fn a_device_without_a_link_shows_why() {
     let mut d = device("reconnect");
     d.phase_reason.clear();
     assert_eq!(
-        card(&d, 1_800_007_261).note,
+        card(WIN, &d, 1_800_007_261).note,
         Some((
             Tone::Warn,
             "just now: link down: media write failed".to_string()
         ))
     );
-    assert!(!labels(&card(&d, 0)).contains(&"State"));
+    assert!(!labels(&card(WIN, &d, 0)).contains(&"State"));
 
     // Buds that never connected: what is waited for, and no block of
     // counters that are all zero.
-    let c = card(&device("waiting"), 0);
+    let c = card(WIN, &device("waiting"), 0);
     assert_eq!(
         (c.badge.as_str(), c.badge_tone),
         ("Buds not connected", Tone::Muted)
@@ -495,14 +502,14 @@ fn a_device_without_a_link_shows_why() {
     // One reconnect counted: the counters are there, the latency is not.
     let mut d = device("waiting");
     d.counters.reconnects = 1;
-    let c = card(&d, 0);
+    let c = card(WIN, &d, 0);
     assert_eq!(c.sections.last().unwrap().title, "Activity");
     assert!(!labels(&c).contains(&"Write latency"));
     // A stream that is open and idle has counters but no latency either.
     let Feed::Live(two) = live("two") else {
         panic!()
     };
-    let idle = card(&two.devices[1], 0);
+    let idle = card(WIN, &two.devices[1], 0);
     assert_eq!(idle.badge, "Ready");
     assert!(labels(&idle).contains(&"Packets sent"));
     assert!(!labels(&idle).contains(&"Write latency"));
@@ -515,7 +522,7 @@ fn a_device_without_a_link_shows_why() {
     ] {
         let mut d = device("waiting");
         d.phase = phase;
-        let c = card(&d, 0);
+        let c = card(WIN, &d, 0);
         assert!(!c.summary.is_empty(), "{phase:?}");
         assert_ne!(c.summary, c.badge, "{phase:?}: said twice");
     }
@@ -525,7 +532,7 @@ fn a_device_without_a_link_shows_why() {
         id: "X".into(),
         ..DeviceStatus::default()
     };
-    let c = card(&bare, 0);
+    let c = card(WIN, &bare, 0);
     assert_eq!(c.title, "X");
     assert_eq!(c.badge, "State unknown");
     assert_eq!(c.summary, "");
@@ -541,7 +548,7 @@ fn events_are_dated_against_the_senders_clock() {
         time_unix: 1_000,
         text: "the driver detached the session".into(),
     });
-    let note = |d: &DeviceStatus, now| card(d, now).note.unwrap();
+    let note = |d: &DeviceStatus, now| card(WIN, d, now).note.unwrap();
     assert_eq!(
         note(&d, 1_002),
         (
@@ -564,7 +571,7 @@ fn events_are_dated_against_the_senders_clock() {
 
 #[test]
 fn headlines_for_everything_that_is_not_a_card() {
-    assert_eq!(headline(&live("uhq")), None);
+    assert_eq!(headline(WIN, &live("uhq")), None);
     for (feed, title) in [
         (Feed::Connecting, "Connecting"),
         (Feed::Down(Outage::NotRunning), "Service not running"),
@@ -579,16 +586,16 @@ fn headlines_for_everything_that_is_not_a_card() {
         (Feed::Down(Outage::Lost), "Reconnecting"),
         (live("nobuds"), "No buds"),
     ] {
-        let (_, t, text) = headline(&feed).unwrap();
+        let (_, t, text) = headline(WIN, &feed).unwrap();
         assert_eq!(t, title);
         assert!(text.len() > 20 && text.ends_with('.'), "{text}");
         // Nothing a user would have to look up or type into a console.
         for jargon in ["sc start", "pipe", "protocol", "AVRCP", "IOCTL"] {
             assert!(!text.contains(jargon), "{jargon} in: {text}");
         }
-        assert!(cards(&feed).is_empty());
+        assert!(cards(WIN, &feed).is_empty());
     }
-    let (_, _, text) = headline(&Feed::Down(Outage::Version { theirs: 7 })).unwrap();
+    let (_, _, text) = headline(WIN, &Feed::Down(Outage::Version { theirs: 7 })).unwrap();
     assert!(
         text.contains("version 7") && text.contains("version 1"),
         "{text}"
@@ -598,7 +605,7 @@ fn headlines_for_everything_that_is_not_a_card() {
 #[test]
 fn the_footer_names_the_service() {
     assert_eq!(
-        footer(&live("uhq")),
+        footer(WIN, &live("uhq")),
         format!(
             "crossc service {} · running for 2 h 01 min",
             env!("CARGO_PKG_VERSION")
@@ -609,13 +616,13 @@ fn the_footer_names_the_service() {
         service: ServiceInfo::default(),
         ..Snapshot::default()
     }));
-    assert_eq!(footer(&bare), "crossc service (version unknown)");
-    assert!(footer(&Feed::Connecting).starts_with("crossc tray "));
+    assert_eq!(footer(WIN, &bare), "crossc service (version unknown)");
+    assert!(footer(WIN, &Feed::Connecting).starts_with("crossc tray "));
 }
 
 #[test]
 fn the_text_report_has_everything() {
-    let text = report(&live("two"));
+    let text = report(WIN, &live("two"));
     for needle in [
         "crossc status",
         "crossc service",
@@ -641,16 +648,16 @@ fn the_text_report_has_everything() {
     }
     assert!(!text.contains('\r'));
 
-    let text = report(&Feed::Down(Outage::NotRunning));
+    let text = report(WIN, &Feed::Down(Outage::NotRunning));
     assert!(
         text.starts_with("crossc status\nService not running: "),
         "{text}"
     );
-    let text = report(&live("adaptive"));
+    let text = report(WIN, &live("adaptive"));
     assert!(text.contains("  Last warning      "), "{text}");
     assert!(text.contains("step 2 of 3"), "{text}");
     // The report keeps the warning the card leaves out, for its time.
-    let text = report(&live("reconnect"));
+    let text = report(WIN, &live("reconnect"));
     assert!(
         text.contains("  Last warning      just now: link down: media write failed"),
         "{text}"
@@ -660,16 +667,16 @@ fn the_text_report_has_everything() {
 
 #[test]
 fn the_flyout_is_one_column_per_device_up_to_two() {
-    let (w0, h0) = flyout_size(&Feed::Down(Outage::NotRunning));
+    let (w0, h0) = flyout_size(WIN, &Feed::Down(Outage::NotRunning));
     assert_eq!(w0, COLUMN_WIDTH + 2 * PADDING);
-    assert_eq!(flyout_size(&live("nobuds")), (w0, h0));
-    let (w1, h1) = flyout_size(&live("uhq"));
+    assert_eq!(flyout_size(WIN, &live("nobuds")), (w0, h0));
+    let (w1, h1) = flyout_size(WIN, &live("uhq"));
     assert_eq!(w1, w0);
     assert!(h1 > h0 && h1 < 820, "{h1}");
     // Buds that never streamed: a short card, not half of it zeros.
-    let (_, hw) = flyout_size(&live("waiting"));
+    let (_, hw) = flyout_size(WIN, &live("waiting"));
     assert!(hw < h1 / 2, "{hw} vs {h1}");
-    let (w2, h2) = flyout_size(&live("two"));
+    let (w2, h2) = flyout_size(WIN, &live("two"));
     assert_eq!(w2, 2 * COLUMN_WIDTH + GAP + 2 * PADDING);
     assert!(h2 < h1 + 60, "side by side, not stacked: {h2} vs {h1}");
     // A third device starts a second row.
@@ -682,11 +689,11 @@ fn the_flyout_is_one_column_per_device_up_to_two() {
         counters: Counters::default(),
         ..DeviceStatus::default()
     });
-    let (w3, h3) = flyout_size(&Feed::Live(s));
+    let (w3, h3) = flyout_size(WIN, &Feed::Live(s));
     assert_eq!(w3, w2);
     assert!(h3 > h2);
     // A warning adds its line.
-    assert!(flyout_size(&live("adaptive")).1 > h1);
+    assert!(flyout_size(WIN, &live("adaptive")).1 > h1);
 }
 
 fn r(left: i32, top: i32, right: i32, bottom: i32) -> Rect {
@@ -769,7 +776,7 @@ fn a_detail_gets_the_lines_its_words_need() {
     assert_eq!(lines(&"x".repeat(41)), 2);
     // Every detail the demo's cards have fits its lines.
     for name in ["waiting", "hifi", "uhq", "adaptive", "reconnect", "two"] {
-        for c in cards(&demo::state(name, 0).unwrap()) {
+        for c in cards(WIN, &demo::state(WIN, name, 0).unwrap()) {
             for r in c.sections.iter().flat_map(|s| &s.rows) {
                 let chars = r.detail.as_ref().map_or(0, |d| d.chars().count());
                 assert!(
@@ -789,9 +796,131 @@ fn unconnected_buds_are_hidden_next_to_connected_ones() {
     };
     s.devices[1].phase = LinkPhase::WaitingBuds;
     let feed = Feed::Live(s.clone());
-    assert_eq!(cards(&feed).len(), 1);
-    assert!(!tooltip(&feed).contains("Buds3 Pro"));
-    assert!(headline(&feed).is_none());
+    assert_eq!(cards(WIN, &feed).len(), 1);
+    assert!(!tooltip(WIN, &feed).contains("Buds3 Pro"));
+    assert!(headline(WIN, &feed).is_none());
     // "Copy details" still lists both.
-    assert!(report(&feed).contains("Buds3 Pro"));
+    assert!(report(WIN, &feed).contains("Buds3 Pro"));
+}
+
+// ---------------------------------------------------------------------------
+// the Linux table
+// ---------------------------------------------------------------------------
+
+const LINUX: Platform = Platform::Linux;
+
+fn linux(name: &str) -> Feed {
+    demo::state(LINUX, name, 0).unwrap()
+}
+
+#[test]
+fn linux_cards_hold_only_what_the_graph_knows() {
+    let c = &cards(LINUX, &linux("resampled"))[0];
+    assert_eq!(
+        (c.badge.as_str(), c.summary.as_str()),
+        ("Streaming", "Seamless HiFi · 24-bit")
+    );
+    assert_eq!(
+        c.stats
+            .iter()
+            .map(|s| (s.label, s.value.as_str()))
+            .collect::<Vec<_>>(),
+        [("Mode", "HiFi"), ("Sample rate", "48 kHz")]
+    );
+    assert_eq!(labels(c), ["Source audio", "Sent to the buds"]);
+    assert_eq!(value(c, "Source audio").value, "96 kHz");
+    assert_eq!(
+        value(c, "Sent to the buds").detail.as_deref(),
+        Some("resampled from 96 kHz")
+    );
+    assert_eq!(
+        value(&cards(LINUX, &linux("idle"))[0], "Source audio").value,
+        "nothing playing"
+    );
+    assert_eq!(tooltip(LINUX, &linux("uhq")), "Buds4 Pro — UHQ 96 kHz/24");
+    assert_eq!(
+        tooltip(LINUX, &linux("idle")),
+        "Buds4 Pro — HiFi 48 kHz/24, idle"
+    );
+    assert!(footer(LINUX, &linux("uhq")).starts_with("crossc tray "));
+    // The same state costs less room than with the link's numbers.
+    assert!(flyout_size(LINUX, &linux("uhq")).1 < flyout_size(WIN, &live("uhq")).1);
+}
+
+#[test]
+fn linux_names_buds_on_another_codec_and_its_own_outages() {
+    let other = linux("other");
+    assert_eq!(tooltip(LINUX, &other), "Buds4 Pro — not on SSC");
+    let c = &cards(LINUX, &other)[0];
+    assert_eq!((c.badge.as_str(), c.badge_tone), ("Not on SSC", Tone::Warn));
+    assert!(c.stats.is_empty());
+    assert!(
+        value(c, "State")
+            .detail
+            .as_deref()
+            .unwrap()
+            .contains("a2dp-sink")
+    );
+    for (name, title, tip) in [
+        (
+            "off",
+            "PipeWire not running",
+            "crossc — PipeWire not running",
+        ),
+        ("nopwdump", "pw-dump missing", "crossc — pw-dump missing"),
+        (
+            "unreadable",
+            "PipeWire unreadable",
+            "crossc — PipeWire unreadable",
+        ),
+        ("nobuds", "No buds", "crossc — no buds"),
+    ] {
+        let feed = linux(name);
+        assert_eq!(headline(LINUX, &feed).unwrap().1, title);
+        assert_eq!(tooltip(LINUX, &feed), tip);
+        assert!(cards(LINUX, &feed).is_empty());
+    }
+    assert!(
+        headline(LINUX, &linux("nobuds"))
+            .unwrap()
+            .2
+            .contains("SSC profiles")
+    );
+    assert!(
+        headline(LINUX, &Feed::Connecting)
+            .unwrap()
+            .2
+            .contains("PipeWire")
+    );
+}
+
+/// The graph has no bitrate, packet counters, MTU, delay, volume or
+/// driver, and there is no service: nothing may stand where they would.
+#[test]
+fn linux_shows_nothing_for_what_the_graph_does_not_know() {
+    for name in demo::state_names(LINUX) {
+        let feed = linux(name);
+        let text = format!("{}\n{}", report(LINUX, &feed), tooltip(LINUX, &feed));
+        for absent in [
+            "kbps",
+            "MTU",
+            "no answer",
+            "not reported",
+            "unknown",
+            "0x",
+            "Driver",
+            "Packet",
+            "Delay",
+            "Volume",
+            "service",
+            "0 bytes",
+            "version",
+            "Windows",
+        ] {
+            assert!(!text.contains(absent), "{name}: {absent:?} in:\n{text}");
+        }
+        for c in cards(LINUX, &feed) {
+            assert!(c.sections.iter().all(|s| !s.rows.is_empty()), "{name}");
+        }
+    }
 }

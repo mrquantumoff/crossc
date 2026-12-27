@@ -49,6 +49,17 @@ impl Bitmap {
         }
         out
     }
+
+    /// ARGB with straight alpha, a byte each in that order (a 32-bit ARGB
+    /// word in network byte order), top-down: what a StatusNotifierItem's
+    /// IconPixmap wants.
+    #[cfg(not(windows))]
+    pub fn to_argb(&self) -> Vec<u8> {
+        self.pixels
+            .iter()
+            .flat_map(|&Rgba(r, g, b, a)| [a, r, g, b])
+            .collect()
+    }
 }
 
 const GREEN_ON_DARK: Rgba = Rgba(0x4c, 0xc3, 0x8a, 255);
@@ -251,6 +262,17 @@ mod tests {
         Glyph::Streaming(Quality::Hifi),
         Glyph::Streaming(Quality::Uhq),
     ];
+
+    #[test]
+    fn pixels_go_out_in_the_order_each_shell_wants() {
+        let b = Bitmap {
+            size: 1,
+            pixels: vec![Rgba(0x10, 0x20, 0x30, 0x80)],
+        };
+        assert_eq!(b.to_bgra_premultiplied(), [0x18, 0x10, 0x08, 0x80]);
+        #[cfg(not(windows))]
+        assert_eq!(b.to_argb(), [0x80, 0x10, 0x20, 0x30]);
+    }
 
     #[test]
     fn every_state_has_its_own_picture_at_every_size_and_theme() {

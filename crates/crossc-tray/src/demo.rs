@@ -2,18 +2,21 @@
 //! without the service, the driver or buds. A script runs through them in
 //! a loop; `--demo-state <name>` holds one. The numbers move with time so
 //! the windows are seen updating.
+//!
+//! Each platform has its own script: the states its source can produce,
+//! holding what that source knows.
 
 use crossc_status::{
     CodecMode, Counters, DeviceStatus, DriverInfo, Event, EventLevel, LinkPhase, LinkStatus,
     PROTOCOL_VERSION, PcmFormat, ServiceInfo, Snapshot, VolumeMode, VolumeStatus,
 };
 
-use crate::view::{Feed, Outage};
+use crate::view::{Feed, Outage, Platform};
 
 /// A made-up clock: the service started at this time.
 const STARTED: u64 = 1_800_000_000;
 
-/// The steps of the script: name, and for how long it is shown (ms).
+/// The steps of the Windows script: name, and for how long it is shown (ms).
 pub const SCRIPT: [(&str, u64); 8] = [
     ("off", 3_000),
     ("waiting", 4_000),
@@ -25,33 +28,56 @@ pub const SCRIPT: [(&str, u64); 8] = [
     ("mismatch", 3_000),
 ];
 
+/// The steps of the Linux script.
+pub const SCRIPT_LINUX: [(&str, u64); 7] = [
+    ("off", 3_000),
+    ("nobuds", 3_000),
+    ("other", 4_000),
+    ("idle", 4_000),
+    ("hifi", 6_000),
+    ("uhq", 6_000),
+    ("two", 8_000),
+];
+
+fn script(p: Platform) -> &'static [(&'static str, u64)] {
+    match p {
+        Platform::Windows => &SCRIPT,
+        Platform::Linux => &SCRIPT_LINUX,
+    }
+}
+
 /// The names `--demo-state` takes.
 #[cfg(test)]
-pub fn state_names() -> Vec<&'static str> {
-    SCRIPT
+pub fn state_names(p: Platform) -> Vec<&'static str> {
+    let extra: &[&str] = match p {
+        Platform::Windows => &["nobuds", "untrusted"],
+        Platform::Linux => &["nopwdump", "unreadable", "resampled"],
+    };
+    script(p)
         .iter()
         .map(|(n, _)| *n)
-        .chain(["nobuds", "untrusted"])
+        .chain(extra.iter().copied())
         .collect()
 }
 
 /// The step of the script at `elapsed_ms` (it loops), and how far into
 /// the script's run that is.
-pub fn step_at(elapsed_ms: u64) -> &'static str {
-    let total: u64 = SCRIPT.iter().map(|(_, d)| d).sum();
+pub fn step_at(p: Platform, elapsed_ms: u64) -> &'static str {
+    let script = script(p);
+    let total: u64 = script.iter().map(|(_, d)| d).sum();
     let mut t = elapsed_ms % total;
-    for (name, d) in SCRIPT {
-        if t < d {
+    for (name, d) in script {
+        if t < *d {
             return name;
         }
         t -= d;
     }
-    SCRIPT[0].0
+    script[0].0
 }
 
 /// The state of the script at `elapsed_ms`.
-pub fn feed_at(elapsed_ms: u64) -> Feed {
-    state(step_at(elapsed_ms), elapsed_ms).unwrap_or(Feed::Connecting)
+pub fn feed_at(p: Platform, elapsed_ms: u64) -> Feed {
+    state(p, step_at(p, elapsed_ms), elapsed_ms).unwrap_or(Feed::Connecting)
 }
 
 fn service(elapsed_ms: u64) -> Snapshot {
@@ -178,9 +204,87 @@ const F96: PcmFormat = PcmFormat {
     channels: 2,
 };
 
-/// The state called `name`, `elapsed_ms` into the demo. `None`: no such
-/// state.
-pub fn state(name: &str, elapsed_ms: u64) -> Option<Feed> {
+/// What the PipeWire graph says of a pair of buds on an SSC profile: the
+/// mode, whether audio goes out, and the rate of what plays.
+fn on_ssc(name: &str, id: &str, mode: CodecMode, playing: Option<u32>) -> DeviceStatus {
+    DeviceStatus {
+        id: id.into(),
+        name: name.into(),
+        phase: if playing.is_some() {
+            LinkPhase::Streaming
+        } else {
+            LinkPhase::Ready
+        },
+        endpoint: playing.map(|sample_rate| PcmFormat {
+            sample_rate,
+            ..PcmFormat::default()
+        }),
+        link: Some(LinkStatus {
+            mode,
+            stream_rate: if mode == CodecMode::Uhq {
+                96_000
+            } else {
+                48_000
+            },
+            stream_bits: 24,
+            ..LinkStatus::default()
+        }),
+        ..DeviceStatus::default()
+    }
+}
+
+/// The Linux state called `name`.
+fn linux_state(name: &str, elapsed_ms: u64) -> Option<Feed> {
+    const BUDS4: (&str, &str) = ("Galaxy Buds4 Pro", "AA:BB:CC:DD:EE:FF");
+    let devices = match name {
+        "off" => return Some(Feed::Down(Outage::NoPipeWire)),
+        "nopwdump" => return Some(Feed::Down(Outage::NoPwDump)),
+        "unreadable" => return Some(Feed::Down(Outage::GraphUnreadable)),
+        "nobuds" => Vec::new(),
+        "other" => vec![DeviceStatus {
+            id: BUDS4.1.into(),
+            name: BUDS4.0.into(),
+            phase: LinkPhase::OtherCodec,
+            phase_reason: "The Bluetooth profile a2dp-sink is active. Choose HiFi or UHQ in \
+                           this icon's menu, or an SSC profile in the sound settings."
+                .into(),
+            ..DeviceStatus::default()
+        }],
+        "idle" => vec![on_ssc(BUDS4.0, BUDS4.1, CodecMode::Hifi, None)],
+        "hifi" => vec![on_ssc(BUDS4.0, BUDS4.1, CodecMode::Hifi, Some(48_000))],
+        "resampled" => vec![on_ssc(BUDS4.0, BUDS4.1, CodecMode::Hifi, Some(96_000))],
+        "uhq" => vec![on_ssc(BUDS4.0, BUDS4.1, CodecMode::Uhq, Some(96_000))],
+        "two" => vec![
+            on_ssc(BUDS4.0, BUDS4.1, CodecMode::Uhq, Some(96_000)),
+            on_ssc(
+                "Galaxy Buds3 Pro",
+                "AA:BB:CC:DD:EE:00",
+                CodecMode::Hifi,
+                None,
+            ),
+        ],
+        _ => return None,
+    };
+    Some(Feed::Live(Box::new(Snapshot {
+        version: PROTOCOL_VERSION,
+        seq: elapsed_ms / 500 + 1,
+        time_unix: STARTED + 7_260 + elapsed_ms / 1000,
+        service: ServiceInfo::default(),
+        devices,
+    })))
+}
+
+/// The state called `name` on `p`, `elapsed_ms` into the demo. `None`: no
+/// such state.
+pub fn state(p: Platform, name: &str, elapsed_ms: u64) -> Option<Feed> {
+    match p {
+        Platform::Windows => windows_state(name, elapsed_ms),
+        Platform::Linux => linux_state(name, elapsed_ms),
+    }
+}
+
+/// The Windows state called `name`.
+fn windows_state(name: &str, elapsed_ms: u64) -> Option<Feed> {
     let mut s = service(elapsed_ms);
     // A stream that started a minute before the demo did.
     let run = 61_000 + elapsed_ms;
@@ -272,12 +376,15 @@ mod tests {
     use super::*;
     use crate::view::{Glyph, Quality, glyph};
 
+    const WIN: Platform = Platform::Windows;
+    const LINUX: Platform = Platform::Linux;
+
     #[test]
     fn the_script_runs_through_every_step_and_loops() {
         let total: u64 = SCRIPT.iter().map(|(_, d)| d).sum();
         let mut seen = Vec::new();
         for t in (0..total).step_by(500) {
-            let name = step_at(t);
+            let name = step_at(WIN, t);
             if seen.last() != Some(&name) {
                 seen.push(name);
             }
@@ -295,19 +402,23 @@ mod tests {
                 "mismatch"
             ]
         );
-        assert_eq!(step_at(total), "off");
-        assert_eq!(step_at(total * 3 + 3_500), "waiting");
-        assert_eq!(step_at(u64::MAX), step_at(u64::MAX % total));
+        assert_eq!(step_at(WIN, total), "off");
+        assert_eq!(step_at(WIN, total * 3 + 3_500), "waiting");
+        assert_eq!(step_at(WIN, u64::MAX), step_at(WIN, u64::MAX % total));
+        assert_eq!(step_at(LINUX, 0), "off");
+        assert_eq!(step_at(LINUX, 3_000), "nobuds");
     }
 
     #[test]
     fn every_state_exists_and_gives_the_icon_it_should() {
-        let icons: Vec<Glyph> = state_names()
-            .into_iter()
-            .map(|n| glyph(&state(n, 0).unwrap_or_else(|| panic!("{n}"))))
-            .collect();
+        let icons = |p| -> Vec<Glyph> {
+            state_names(p)
+                .into_iter()
+                .map(|n| glyph(&state(p, n, 0).unwrap_or_else(|| panic!("{n}"))))
+                .collect()
+        };
         assert_eq!(
-            icons,
+            icons(WIN),
             [
                 Glyph::Off,
                 Glyph::Waiting,
@@ -321,21 +432,41 @@ mod tests {
                 Glyph::Problem,
             ]
         );
-        assert_eq!(state("no such state", 0), None);
+        assert_eq!(
+            icons(LINUX),
+            [
+                Glyph::Off,
+                Glyph::Waiting,
+                Glyph::Waiting,
+                Glyph::Ready(Quality::Hifi),
+                Glyph::Streaming(Quality::Hifi),
+                Glyph::Streaming(Quality::Uhq),
+                Glyph::Streaming(Quality::Uhq),
+                Glyph::Problem,
+                Glyph::Problem,
+                Glyph::Streaming(Quality::Hifi),
+            ]
+        );
+        assert_eq!(state(WIN, "no such state", 0), None);
+        assert_eq!(state(LINUX, "adaptive", 0), None);
     }
 
     #[test]
     fn demo_states_are_snapshots_the_wire_carries() {
-        for n in state_names() {
+        for (p, n) in [WIN, LINUX]
+            .into_iter()
+            .flat_map(|p| state_names(p).into_iter().map(move |n| (p, n)))
+        {
             for t in [0, 1_234, 3_600_000] {
-                if let Some(Feed::Live(s)) = state(n, t) {
+                if let Some(Feed::Live(s)) = state(p, n, t) {
                     let msg = crossc_status::wire::encode(&s).unwrap();
                     assert_eq!(crossc_status::wire::decode(&msg).unwrap(), *s, "{n}");
                 }
             }
         }
         // Numbers move.
-        let (Some(Feed::Live(a)), Some(Feed::Live(b))) = (state("uhq", 0), state("uhq", 2_000))
+        let (Some(Feed::Live(a)), Some(Feed::Live(b))) =
+            (state(WIN, "uhq", 0), state(WIN, "uhq", 2_000))
         else {
             panic!()
         };
@@ -345,8 +476,8 @@ mod tests {
 
     #[test]
     fn no_real_address_or_user_path_in_the_demo() {
-        for n in state_names() {
-            let text = format!("{:?}", state(n, 0));
+        for n in state_names(WIN) {
+            let text = format!("{:?}", state(WIN, n, 0));
             assert!(!text.contains(r"C:\Users"), "{n}");
         }
     }

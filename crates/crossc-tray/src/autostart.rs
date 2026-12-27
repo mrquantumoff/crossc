@@ -1,9 +1,13 @@
-//! "Start with Windows": a value under the current user's Run key that
-//! names this exe. Per user, HKEY_CURRENT_USER only: no elevation, and
-//! nothing any other user's session sees.
+//! Starting the tray icon at logon, per user: no elevation, and nothing
+//! any other user's session sees.
 //!
-//! The key is a parameter everywhere, so the tests run on a key of their
-//! own and never touch the real Run key.
+//! * Windows, "Start with Windows": a value under the current user's Run
+//!   key (HKEY_CURRENT_USER) that names this exe.
+//! * Linux, "Start on login": an XDG autostart entry,
+//!   `~/.config/autostart/crossc-tray.desktop`, whose `Exec` is this exe.
+//!
+//! The key and the directory are parameters everywhere, so the tests run
+//! on their own and never touch the real ones.
 
 use std::path::Path;
 
@@ -163,10 +167,134 @@ pub fn taskbar_is_light() -> bool {
     r == ERROR_SUCCESS && value != 0
 }
 
+/// The autostart entry's file name.
+#[cfg(not(windows))]
+pub const ENTRY: &str = "crossc-tray.desktop";
+
+/// The user's XDG autostart directory. `None`: no home to put it in.
+#[cfg(not(windows))]
+pub fn dir() -> Option<std::path::PathBuf> {
+    use std::path::PathBuf;
+    std::env::var_os("XDG_CONFIG_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
+        .map(|c| c.join("autostart"))
+}
+
+/// `exe` as the `Exec` key of a desktop entry: quoted, with what the
+/// Desktop Entry Specification reserves escaped (twice for the backslash:
+/// once for the quoting, once as a string value) and `%` doubled.
+#[cfg(not(windows))]
+pub fn exec(exe: &Path) -> String {
+    let mut out = String::from("\"");
+    for c in exe.display().to_string().chars() {
+        match c {
+            '"' | '`' | '$' => {
+                out.push_str("\\\\");
+                out.push(c);
+            }
+            '\\' => out.push_str("\\\\\\\\"),
+            '%' => out.push_str("%%"),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// The autostart entry that starts `exe`.
+#[cfg(not(windows))]
+pub fn entry(exe: &Path) -> String {
+    format!(
+        "[Desktop Entry]\n\
+         Type=Application\n\
+         Name=crossc tray\n\
+         Comment=Shows what crossc streams to the Galaxy Buds\n\
+         Exec={}\n\
+         Icon=audio-headphones\n\
+         Terminal=false\n\
+         X-GNOME-Autostart-enabled=true\n",
+        exec(exe)
+    )
+}
+
+/// Is `exe` started at login through the entry in `dir`? An entry that
+/// names another copy, or one the user has hidden, does not count.
+#[cfg(not(windows))]
+pub fn enabled(dir: &Path, exe: &Path) -> bool {
+    let Ok(text) = std::fs::read_to_string(dir.join(ENTRY)) else {
+        return false;
+    };
+    let key = |name: &str| {
+        text.lines()
+            .filter_map(|l| l.split_once('='))
+            .find(|(k, _)| k.trim() == name)
+            .map(|(_, v)| v.trim())
+    };
+    key("Exec") == Some(exec(exe).as_str()) && key("Hidden") != Some("true")
+}
+
+/// Turn the autostart of `exe` on or off.
+#[cfg(not(windows))]
+pub fn set(dir: &Path, exe: &Path, on: bool) -> Result<(), String> {
+    let path = dir.join(ENTRY);
+    let done = if on {
+        std::fs::create_dir_all(dir).and_then(|()| std::fs::write(&path, entry(exe)))
+    } else {
+        match std::fs::remove_file(&path) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+            _ => Ok(()),
+        }
+    };
+    done.map_err(|e| format!("{}: {e}", path.display()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::path::PathBuf;
+
+    #[cfg(not(windows))]
+    #[test]
+    fn the_exec_key_quotes_and_escapes_the_path() {
+        assert_eq!(
+            exec(Path::new("/usr/local/bin/crossc-tray")),
+            r#""/usr/local/bin/crossc-tray""#
+        );
+        assert_eq!(
+            exec(Path::new(r#"/home/a b/50%/$x/`y`/"z"/w\v"#)),
+            r#""/home/a b/50%%/\\$x/\\`y\\`/\\"z\\"/w\\\\v""#
+        );
+    }
+
+    /// In a directory of this test's own, deleted afterwards.
+    #[cfg(not(windows))]
+    #[test]
+    fn toggling_writes_and_removes_the_entry() {
+        let dir = std::env::temp_dir().join(format!("crossc-tray-test-{}", std::process::id()));
+        let auto = dir.join("autostart");
+        let exe = PathBuf::from("/usr/local/bin/crossc-tray");
+        let other = PathBuf::from("/opt/crossc/crossc-tray");
+        assert!(!enabled(&auto, &exe), "no entry yet");
+        set(&auto, &exe, false).unwrap(); // off when already off: fine
+        set(&auto, &exe, true).unwrap();
+        assert!(enabled(&auto, &exe));
+        let text = std::fs::read_to_string(auto.join(ENTRY)).unwrap();
+        assert!(text.starts_with("[Desktop Entry]\n"));
+        assert!(text.contains("\nExec=\"/usr/local/bin/crossc-tray\"\n"));
+        // The entry names another copy: not "on" for this one, and turning
+        // it on points it here.
+        assert!(!enabled(&auto, &other));
+        set(&auto, &other, true).unwrap();
+        assert!(enabled(&auto, &other) && !enabled(&auto, &exe));
+        // Hidden by the desktop's own autostart settings: off.
+        std::fs::write(auto.join(ENTRY), format!("{}Hidden=true\n", entry(&other))).unwrap();
+        assert!(!enabled(&auto, &other));
+        set(&auto, &other, false).unwrap();
+        assert!(!auto.join(ENTRY).exists());
+        let _ = std::fs::remove_dir_all(dir);
+    }
 
     #[test]
     fn the_command_is_the_quoted_path() {

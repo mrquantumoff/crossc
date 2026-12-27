@@ -74,6 +74,10 @@ wire_enum! {
         Reconnecting => "reconnecting",
         /// The session has ended (service stopping, machine going to sleep).
         Stopped => "stopped",
+        /// The buds are connected and take audio, but not as SSC: another
+        /// codec's Bluetooth profile is active (Linux, where the profile is
+        /// the user's choice; [`DeviceStatus::phase_reason`] names it).
+        OtherCodec => "other-codec",
     }
 }
 
